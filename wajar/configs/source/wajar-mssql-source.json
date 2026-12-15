@@ -1,0 +1,31 @@
+{
+    "name": "wajar-mssql-source",
+    "config": {
+        "connector.class": "io.debezium.connector.sqlserver.SqlServerConnector",
+        "tasks.max": "1",
+        "database.hostname": "${env:CONNECT_MSSQL_HOST}",
+        "database.port": "${env:CONNECT_MSSQL_PORT}",
+        "database.user": "${env:MSSQL_USER}",
+        "database.password": "${env:MSSQL_USER_PASSWORD}",
+        "database.names": "${env:MSSQL_DB}",
+        "database.encrypt": "${env:MSSQL_ENCRYPT}",
+        "database.trustServerCertificate": "true",
+        "topic.prefix": "mssql-wajar-cdc",
+        "table.include.list": "dbo.Wajar_RefProgPembelajaran,dbo.Wajar_RefJnsEviden,dbo.Wajar_Pembelajaran,dbo.Wajar_Pembelajaran_Tgl,dbo.Wajar_Pembelajaran_Eviden,dbo.Wajar_Pembelajaran_Migrasi,dbo.kursusenrollwajar,dbo.users",
+        "message.key.columns": "diansipinter.dbo.Wajar_RefProgPembelajaran:KdProgPembelajaran;diansipinter.dbo.Wajar_RefJnsEviden:KdJnsEviden;diansipinter.dbo.Wajar_Pembelajaran:IDPembelajaran;diansipinter.dbo.Wajar_Pembelajaran_Tgl:IDPembelajaranTgl;diansipinter.dbo.Wajar_Pembelajaran_Eviden:IDPembelajaranEviden;diansipinter.dbo.Wajar_Pembelajaran_Migrasi:IDPembelajaranMigrasi;diansipinter.dbo.kursusenrollwajar:id;diansipinter.dbo.users:npp",
+        "schema.history.internal.kafka.bootstrap.servers": "${env:CONNECT_KAFKA_BOOTSTRAP}",
+        "schema.history.internal.kafka.topic": "schema-changes.mssql.wajar",
+        "tombstones.on.delete": "true",
+        "decimal.handling.mode": "double",
+        "time.precision.mode": "connect",
+        "transforms": "wib",
+        "transforms.wib.type": "io.debezium.transforms.TimezoneConverter",
+        "transforms.wib.converted.timezone": "Asia/Jakarta",
+        "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+        "key.converter.schemas.enable": "true",
+        "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+        "value.converter.schemas.enable": "true",
+        "NOTE message.key.columns": "Key of every event = the sync key from tables.json, not necessarily the primary key.",
+        "NOTE transforms.wib": "SQL Server datetime values are WIB wall-clock time without a zone, and Debezium sends them as if they were UTC. TimezoneConverter reads them as wall-clock time in mssql.time_zone from tables.json (Asia/Jakarta), so 10:00 arrives in PostgreSQL as 03:00 UTC. Dates are not changed."
+    }
+}

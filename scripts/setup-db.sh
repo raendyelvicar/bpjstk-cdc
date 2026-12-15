@@ -12,7 +12,7 @@ check_sink_logins
 if command -v sqlcmd >/dev/null; then
   SQLCMD=(sqlcmd)
 else
-  SQLCMD=(docker exec -i sqlserver "$(docker exec sqlserver sh -c 'ls /opt/mssql-tools18/bin/sqlcmd 2>/dev/null || ls /opt/mssql-tools/bin/sqlcmd')")
+  SQLCMD=(docker exec -i "$MSSQL_CONTAINER" "$(docker exec "$MSSQL_CONTAINER" sh -c 'ls /opt/mssql-tools18/bin/sqlcmd 2>/dev/null || ls /opt/mssql-tools/bin/sqlcmd')")
 fi
 run_mssql() {
   "${SQLCMD[@]}" -S "$MSSQL_HOST,$MSSQL_PORT" -U "$MSSQL_ADMIN_USER" -P "$MSSQL_PASSWORD" -C -I -b "${@:2}" -i /dev/stdin < "$1"
@@ -22,27 +22,33 @@ run_mssql() {
 if command -v psql >/dev/null; then
   PSQL=(psql)
 else
-  PSQL=(docker exec -i -e PGPASSWORD postgres psql)
+  PSQL=(docker exec -i -e PGPASSWORD "$PG_CONTAINER" psql)
 fi
 export PGPASSWORD="$PG_PASSWORD"
 run_pg() {
   "${PSQL[@]}" -h "$PG_HOST" -p "$PG_PORT" -U "$PG_ADMIN_USER" -d "$PG_DB" -v ON_ERROR_STOP=1 "${@:2}" < "$1"
 }
 
-echo "== SQL Server ($MSSQL_HOST:$MSSQL_PORT) =="
-run_mssql sql/mssql-01-schema.sql
-run_mssql sql/mssql-02-enable-cdc.sql
-run_mssql sql/mssql-03-lww-trigger.sql
-run_mssql sql/mssql-05-sink-login.sql -v SINK_USER="$MSSQL_SINK_USER" SINK_PW="$MSSQL_SINK_PASSWORD"
+# Scripts 01, 02, 03 and 05 of each side, from SQL_DIR (sql/ for the POC, wajar/sql for WAJAR,
+# picked by CDC_PROFILE). 00 (readiness) is run by scripts/check-ready.sh. 04 (relax FKs) runs
+# only with RELAX_FK=true: with one sink per table a child row can reach the target before its
+# parent, and an enforced FK then fails that sink's task (restart it once the parent is there).
+STEPS='0[1235]'; [ "$RELAX_FK" = true ] && STEPS='0[12345]'
+echo "RELAX_FK=$RELAX_FK: running scripts $STEPS"
+echo "== SQL Server ($MSSQL_HOST:$MSSQL_PORT) [$SQL_DIR]"
+for f in "$SQL_DIR"/mssql-$STEPS-*.sql; do
+  echo "-- $f"
+  run_mssql "$f" -v SINK_USER="$MSSQL_SINK_USER" SINK_PW="$MSSQL_SINK_PASSWORD"
+done
 
-echo "== PostgreSQL ($PG_HOST:$PG_PORT/$PG_DB) =="
-run_pg sql/postgres-01-schema.sql
-if [ "$PG_USER" = debezium_replication ]; then
-  run_pg sql/postgres-02-replication.sql -v pw="$PG_USER_PASSWORD"
-else
-  run_pg sql/postgres-02-replication.sql   # source logs in as $PG_USER; leave the role's password alone
-fi
-run_pg sql/postgres-03-lww-trigger.sql
-run_pg sql/postgres-05-sink-role.sql -v sink_user="$PG_SINK_USER" -v sink_pw="$PG_SINK_PASSWORD"
+echo "== PostgreSQL ($PG_HOST:$PG_PORT/$PG_DB) [$SQL_DIR]"
+PG_VARS=(-v sink_user="$PG_SINK_USER" -v sink_pw="$PG_SINK_PASSWORD")
+# debezium_replication gets PG_USER_PASSWORD only when it is the source login; otherwise
+# the source logs in as $PG_USER and the role's password is left alone.
+[ "$PG_USER" = debezium_replication ] && PG_VARS+=(-v pw="$PG_USER_PASSWORD")
+for f in "$SQL_DIR"/postgres-$STEPS-*.sql; do
+  echo "-- $f"
+  run_pg "$f" "${PG_VARS[@]}"
+done
 
 echo "Done."

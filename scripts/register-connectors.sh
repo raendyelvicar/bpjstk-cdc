@@ -47,6 +47,7 @@ fi
 
 # Order matters: sources create the CDC topics, ksqlDB filters them into the
 # *.to-mssql / *.to-pg topics (loop prevention), and the sinks read those.
-put configs/source/bpjsk-mssql-source.json configs/source/bpjsk-postgres-source.json
+# CONFIG_DIR comes from CDC_PROFILE (scripts/env.sh): configs/ for the POC, wajar/configs for WAJAR.
+put "$CONFIG_DIR"/source/*.json
 $DRY_RUN || bash scripts/register-ksqldb.sh
-put configs/sink/bpjsk-postgres-sink.json configs/sink/bpjsk-mssql-sink.json
+put "$CONFIG_DIR"/sink/*.json

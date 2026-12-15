@@ -12,7 +12,7 @@ REPLACE=false
 # The filter drops the changes the sink logins (PG_SINK_USER / MSSQL_SINK_USER,
 # from scripts/env.sh) make; see the SQL file.
 KSQL=$KSQLDB_URL
-SQL_FILE=${SQL_FILE:-sql/ksqldb-01-loop-filter.sql}
+SQL_FILE=${SQL_FILE:-$SQL_DIR/ksqldb-01-loop-filter.sql}
 # Partitions for a source topic that doesn't exist yet. Debezium only creates a
 # table's topic on its first event, and ksqlDB can't create a stream on a missing
 # topic. TODO(remote-kafka): match the remote cluster's num.partitions.

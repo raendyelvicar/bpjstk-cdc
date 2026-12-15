@@ -1,0 +1,27 @@
+{
+    "name": "wajar-postgres-source",
+    "config": {
+        "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+        "tasks.max": "1",
+        "database.hostname": "${env:CONNECT_PG_HOST}",
+        "database.port": "${env:CONNECT_PG_PORT}",
+        "database.user": "${env:PG_USER}",
+        "database.password": "${env:PG_USER_PASSWORD}",
+        "database.dbname": "${env:PG_DB}",
+        "plugin.name": "pgoutput",
+        "publication.name": "wajar_publication",
+        "publication.autocreate.mode": "disabled",
+        "slot.name": "wajar_pg_slot",
+        "topic.prefix": "pg-wajar-cdc",
+        "table.include.list": "public.wajar_ref_prog_pembelajaran,public.ref_wajar_jenis_eviden,public.trans_wajar_pembelajaran,public.trans_wajar_pembelajaran_tanggal,public.trans_wajar_pembelajaran_eviden,public.trans_wajar_pembelajaran_migrasi,public.map_wajar_kursus_enroll,public.ref_pegawai",
+        "message.key.columns": "public.wajar_ref_prog_pembelajaran:kd_prog_pembelajaran;public.ref_wajar_jenis_eviden:kode_jenis_eviden;public.trans_wajar_pembelajaran:id_pembelajaran;public.trans_wajar_pembelajaran_tanggal:id_pembelajaran_tanggal;public.trans_wajar_pembelajaran_eviden:id_pembelajaran_eviden;public.trans_wajar_pembelajaran_migrasi:id_pembelajaran_migrasi;public.map_wajar_kursus_enroll:id_legacy;public.ref_pegawai:npp",
+        "tombstones.on.delete": "true",
+        "decimal.handling.mode": "double",
+        "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+        "key.converter.schemas.enable": "true",
+        "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+        "value.converter.schemas.enable": "true",
+        "NOTE message.key.columns": "Key of every event = the sync key (e.g. id_pembelajaran), not the local id primary key.",
+        "NOTE time zone": "timestamptz values leave as UTC instants; the SQL Server sinks write them as UTC and the SQL Server trigger converts them to WIB (mssql.time_zone_windows in tables.json)."
+    }
+}

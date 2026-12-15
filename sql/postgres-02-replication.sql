@@ -12,7 +12,7 @@ END $$;
 ALTER ROLE debezium_replication PASSWORD :'pw';
 \endif
 
-GRANT CONNECT ON DATABASE bpjsk_poc TO debezium_replication;
+GRANT CONNECT ON DATABASE :"DBNAME" TO debezium_replication;
 GRANT USAGE ON SCHEMA public TO debezium_replication;
 GRANT SELECT ON public.bpjs_membership, public.bpjs_monthly_contribution, public.bpjs_claim
   TO debezium_replication;

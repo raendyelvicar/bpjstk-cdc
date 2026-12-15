@@ -29,6 +29,14 @@ if [ -f "$ENV_FILE" ]; then
   unset line key
 fi
 
+# ---- Which table set: poc (sql/, configs/) or wajar (wajar/sql, wajar/configs).
+CDC_PROFILE=${CDC_PROFILE:-poc}
+if [ "$CDC_PROFILE" = poc ]; then
+  SQL_DIR=${SQL_DIR:-sql}; CONFIG_DIR=${CONFIG_DIR:-configs}
+else
+  SQL_DIR=${SQL_DIR:-$CDC_PROFILE/sql}; CONFIG_DIR=${CONFIG_DIR:-$CDC_PROFILE/configs}
+fi
+
 : "${MSSQL_PASSWORD:?set MSSQL_PASSWORD in $ENV_FILE}"
 : "${PG_PASSWORD:?set PG_PASSWORD in $ENV_FILE}"
 
@@ -87,12 +95,24 @@ KSQLDB_PASSWORD=${KSQLDB_PASSWORD:-}
 # ${env:...} and the Connect worker must have them set (the local compose does).
 CONNECT_SECRETS=${CONNECT_SECRETS:-inline}
 
+# ---- Connector details (WAJAR configs use them; harmless for the POC)
+# SQL Server JDBC encrypt flag (true when the server forces encryption).
+MSSQL_ENCRYPT=${MSSQL_ENCRYPT:-false}
+DLQ_REPLICATION_FACTOR=${DLQ_REPLICATION_FACTOR:-1}
+# true: setup-db.sh also runs the 04 scripts (relax the FKs on the synced tables).
+RELAX_FK=${RELAX_FK:-false}
+# Containers that hold psql / sqlcmd when they aren't installed on this machine.
+PG_CONTAINER=${PG_CONTAINER:-postgres}
+MSSQL_CONTAINER=${MSSQL_CONTAINER:-sqlserver}
+
 export CONNECT_MSSQL_HOST CONNECT_MSSQL_PORT CONNECT_PG_HOST CONNECT_PG_PORT CONNECT_KAFKA_BOOTSTRAP \
   MSSQL_HOST MSSQL_PORT MSSQL_DB PG_HOST PG_PORT PG_DB MSSQL_ADMIN_USER PG_ADMIN_USER \
   MSSQL_PASSWORD PG_PASSWORD MSSQL_USER MSSQL_USER_PASSWORD PG_USER PG_USER_PASSWORD \
   MSSQL_SINK_USER MSSQL_SINK_PASSWORD PG_SINK_USER PG_SINK_PASSWORD \
   MSSQL_SINK_HOST MSSQL_SINK_PORT MSSQL_SINK_DB PG_SINK_HOST PG_SINK_PORT PG_SINK_DB \
-  CONNECT_URL CONNECT_USER CONNECT_PWD KSQLDB_URL KSQLDB_USER KSQLDB_PASSWORD CONNECT_SECRETS
+  CONNECT_URL CONNECT_USER CONNECT_PWD KSQLDB_URL KSQLDB_USER KSQLDB_PASSWORD CONNECT_SECRETS \
+  CDC_PROFILE SQL_DIR CONFIG_DIR MSSQL_ENCRYPT DLQ_REPLICATION_FACTOR RELAX_FK \
+  PG_CONTAINER MSSQL_CONTAINER
 
 # A sink login shared with a writer breaks replication silently: the loop
 # filter drops that writer's changes as echoes. Refuse the obvious cases.

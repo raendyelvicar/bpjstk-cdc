@@ -997,6 +997,11 @@ def sink(t, direction):
         "primary.key.mode": "record_key",
         "delete.enabled": "true",
         "schema.evolution": "none",
+        # One task writes one batch at a time: a small pool is enough. The default (min 5) times
+        # 16 sinks is 80 idle connections, which exhausted a max_connections=50 server in testing.
+        "connection.pool.min_size": "1",
+        "connection.pool.max_size": "2",
+        "connection.pool.acquire_increment": "1",
         "table.name.format": fq,
         "collection.name.format": fq,
         "errors.tolerance": "all",

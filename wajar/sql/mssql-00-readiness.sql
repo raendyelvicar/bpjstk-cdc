@@ -25,6 +25,18 @@ SELECT name, is_cdc_enabled, recovery_model_desc, collation_name,
        CASE WHEN is_cdc_enabled = 1 THEN 'OK' ELSE 'not yet (setup enables it)' END AS status
 FROM sys.databases WHERE name = DB_NAME();
 
+PRINT '== 2b. Versioning: Accelerated Database Recovery (2019+) and snapshot isolation (information only)';
+IF COL_LENGTH('sys.databases', 'is_accelerated_database_recovery_on') IS NOT NULL
+    EXEC sys.sp_executesql N'SELECT name, is_accelerated_database_recovery_on AS adr_on,
+           snapshot_isolation_state_desc, is_read_committed_snapshot_on AS rcsi_on,
+           CASE WHEN is_accelerated_database_recovery_on = 1
+                THEN ''ADR on: watch PERSISTED_VERSION_CLEANER CPU under sink load'' ELSE ''OK'' END AS status
+    FROM sys.databases WHERE name = DB_NAME();';
+ELSE
+    SELECT name, snapshot_isolation_state_desc, is_read_committed_snapshot_on AS rcsi_on,
+           'OK (no ADR before SQL Server 2019)' AS status
+    FROM sys.databases WHERE name = DB_NAME();
+
 PRINT '== 3. Tables and mapped columns (MISSING = fix wajar/tables.json or the table first)';
 DECLARE @exp TABLE (tbl SYSNAME, col SYSNAME, role NVARCHAR(20), pg_col SYSNAME NULL);
 INSERT INTO @exp (tbl, col, role, pg_col) VALUES

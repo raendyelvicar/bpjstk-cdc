@@ -63,6 +63,22 @@ wait for a fix. A retry still goes through last-writer-wins (an older change is 
 no outbox row. Rows in error are kept by the retention cleanup. Only an error that dooms the whole
 SQL Server transaction is raised; the sink then fails that batch and retries it.
 
+## Readiness check
+
+Run before setup on the client's servers; read-only, generated with the rest from `tables.json`.
+Look for WRONG, MISSING, BLOCKS, RESTART and REVIEW.
+
+```bash
+sqlcmd -S <host>,<port> -U <admin> -C -I -d diansipinter -i wajar/outbox/sql/mssql-00-readiness.sql -W -s "|"
+psql -h <host> -p <port> -U <admin> -d smartcorpu_wajar_db -f wajar/outbox/sql/postgres-00-readiness.sql
+```
+
+Checked: server (version, edition, `wal_level`, free slots, SQL Server Agent, time zone), mapped columns
+(an outbox column is declared from `tables.json`: a longer or other-typed business column makes
+application writes fail once the trigger is on), NOT NULL columns outside the mapping, sync keys
+(unique, identity, SQL Server's IDENTITY counter below the PostgreSQL range), existing triggers (the
+old flow's are WRONG), names the flow creates, and the setup login's rights.
+
 ## Run locally
 
 ```bash

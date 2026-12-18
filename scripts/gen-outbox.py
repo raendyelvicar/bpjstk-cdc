@@ -759,11 +759,326 @@ def sink(t, direction):
     return {"name": f"{OB['name']}-{direction}-{t['short'].replace('_', '-')}", "config": c}
 
 
+# =============================================================================
+# Readiness checks (read-only), only what the outbox flow needs
+# =============================================================================
+def sql_list(values, n=""):
+    return ", ".join(f"{n}'{v}'" for v in values)
+
+
+def ms_expect(t):
+    """(type, length) a business column must have: the outbox column is declared from tables.json."""
+    m = re.fullmatch(r"(n?varchar)\((\d+)\)", t)
+    if m:
+        return m.group(1), int(m.group(2))
+    return {"int": "int", "tinyint": "tinyint", "bool": "bit", "float": "float", "date": "date", "datetime": "datetime"}[t], None
+
+
+def pg_expect(c):
+    ty = pg_type(c)
+    m = re.fullmatch(r"varchar\((\d+)\)", ty)
+    if m:
+        return "character varying", int(m.group(1))
+    return {"timestamptz": "timestamp with time zone", "timestamp": "timestamp without time zone"}.get(ty, ty), None
+
+
+def null(v):
+    return "NULL" if v is None else str(v)
+
+
+def ready_mssql(tables):
+    names = [t["mssql"] for t in tables]
+    objs = ", ".join(f"OBJECT_ID(N'{MSS}.{n}')" for n in names)
+    tz = MS["time_zone_windows"].replace("'", "''")
+    exp = ",\n    ".join(f"(N'{t['mssql']}', N'{c[0]}', N'{ms_expect(c[2])[0]}', {null(ms_expect(c[2])[1])})"
+                          for t in tables for c in cols(t))
+    inserted = ",\n    ".join(f"(N'{t['mssql']}', N'{c[0]}')" for t in tables if t.get("to_mssql_inserts", True) for c in cols(t))
+    ins_tables = [t["mssql"] for t in tables if t.get("to_mssql_inserts", True)]
+    keys = ",\n    ".join(f"(N'{t['mssql']}', N'{t['key'][0]}', {1 if t['mssql_key_identity'] else 0})" for t in tables)
+    # Per table, guarded: keys that occur more than once.
+    key_stats = "\n".join(
+        f"IF OBJECT_ID(N'{MSS}.{t['mssql']}', N'U') IS NOT NULL AND COL_LENGTH(N'{MSS}.{t['mssql']}', N'{t['key'][0]}') IS NOT NULL\n"
+        f"    EXEC (N'INSERT INTO #keystats SELECT N''{t['mssql']}'', COUNT(*) FROM "
+        f"(SELECT {q(t['key'][0])} FROM {q(MSS)}.{q(t['mssql'])} GROUP BY {q(t['key'][0])} HAVING COUNT(*) > 1) d');"
+        for t in tables)
+    return f"""{HEADER}-- Readiness check for the SQL Server side of the outbox flow. Read-only: changes nothing.
+-- Run as the admin login before setup and send the results to the CDC implementer:
+--   sqlcmd -S <host>,<port> -U <admin> -C -I -d {MSDB} -i mssql-00-readiness.sql -W -s "|"
+-- Look for WRONG, MISSING, BLOCKS and REVIEW in the status columns.
+SET NOCOUNT ON;
+USE [{MSDB}];
+
+PRINT '== 1. Server: edition and version, SQL logins, time zone, SQL Server Agent';
+DECLARE @ver NVARCHAR(30) = CAST(SERVERPROPERTY('ProductVersion') AS NVARCHAR(30));
+DECLARE @major INT = CAST(PARSENAME(@ver, 4) AS INT), @build INT = CAST(PARSENAME(@ver, 2) AS INT);
+SELECT @ver AS version, CAST(SERVERPROPERTY('Edition') AS NVARCHAR(60)) AS edition,
+       CASE WHEN CAST(SERVERPROPERTY('EngineEdition') AS INT) = 4 THEN 'WRONG: Express has no CDC'
+            WHEN @major < 13 OR (@major = 13 AND @build < 4001) THEN 'WRONG: needs SQL Server 2016 SP1 or newer'
+            ELSE 'OK' END AS version_status,
+       CASE WHEN SERVERPROPERTY('IsIntegratedSecurityOnly') = 1 THEN 'WRONG: SQL logins disabled (enabling needs a restart)'
+            ELSE 'OK' END AS sql_logins;
+IF @major >= 13
+    EXEC (N'SELECT N''{tz}'' AS time_zone,
+           CASE WHEN EXISTS (SELECT 1 FROM sys.time_zone_info WHERE name = N''{tz}'') THEN ''OK''
+                ELSE ''WRONG: unknown time zone; fix mssql.time_zone_windows in tables.json'' END AS status;');
+BEGIN TRY
+    SELECT servicename, status_desc, startup_type_desc,
+           CASE WHEN status_desc <> 'Running' THEN 'WRONG: must be running (CDC capture and the wajar_sync jobs)'
+                WHEN startup_type_desc <> 'Automatic' THEN 'REVIEW: set startup to Automatic' ELSE 'OK' END AS status
+    FROM sys.dm_server_services WHERE servicename LIKE 'SQL Server Agent%';
+END TRY
+BEGIN CATCH
+    SELECT 'SQL Server Agent' AS checked, 'REVIEW: needs VIEW SERVER STATE; check the Agent service another way' AS status;
+END CATCH;
+
+PRINT '== 2. Database: CDC and transaction log';
+SELECT name, is_cdc_enabled, recovery_model_desc, log_reuse_wait_desc,
+       CASE WHEN log_reuse_wait_desc NOT IN ('NOTHING', 'LOG_BACKUP', 'CHECKPOINT', 'REPLICATION')
+            THEN 'REVIEW: log cannot be reused: ' + log_reuse_wait_desc
+            WHEN is_cdc_enabled = 0 THEN 'OK (setup enables CDC)' ELSE 'OK' END AS status
+FROM sys.databases WHERE name = DB_NAME();
+
+PRINT '== 3. Tables and mapped columns. The outbox copies each column with the type in tables.json:';
+PRINT '   a business column longer or of another type makes application writes fail once the trigger is on.';
+DECLARE @exp TABLE (tbl SYSNAME, col SYSNAME, typ SYSNAME, len INT);
+INSERT INTO @exp VALUES
+    {exp};
+DECLARE @res TABLE (tbl SYSNAME, col SYSNAME, expected NVARCHAR(60), actual NVARCHAR(60), status NVARCHAR(200));
+INSERT INTO @res
+SELECT e.tbl, e.col, e.typ + ISNULL('(' + CAST(e.len AS NVARCHAR(10)) + ')', ''),
+       TYPE_NAME(c.system_type_id) + CASE WHEN x.chars IS NULL THEN '' WHEN x.chars = -1 THEN '(max)' ELSE '(' + CAST(x.chars AS NVARCHAR(10)) + ')' END,
+       CASE WHEN OBJECT_ID(N'{MSS}.' + QUOTENAME(e.tbl), N'U') IS NULL THEN 'MISSING TABLE'
+            WHEN c.name IS NULL THEN 'MISSING COLUMN'
+            WHEN e.len IS NOT NULL AND NOT (TYPE_NAME(c.system_type_id) IN ('varchar', 'char')
+                                          OR (e.typ = 'nvarchar' AND TYPE_NAME(c.system_type_id) IN ('nvarchar', 'nchar')))
+                 THEN 'WRONG: type differs; fix tables.json'
+            WHEN e.len IS NOT NULL AND (x.chars = -1 OR x.chars > e.len) THEN 'WRONG: longer than tables.json; fix tables.json'
+            WHEN e.len IS NOT NULL THEN 'OK'
+            WHEN TYPE_NAME(c.system_type_id) = e.typ
+              OR (e.typ = 'int' AND TYPE_NAME(c.system_type_id) IN ('smallint', 'tinyint'))
+              OR (e.typ = 'float' AND TYPE_NAME(c.system_type_id) IN ('real', 'int', 'smallint', 'tinyint'))
+              OR (e.typ = 'datetime' AND TYPE_NAME(c.system_type_id) = 'smalldatetime') THEN 'OK'
+            ELSE 'WRONG: type differs; fix tables.json' END
+FROM @exp e
+LEFT JOIN sys.columns c ON c.object_id = OBJECT_ID(N'{MSS}.' + QUOTENAME(e.tbl)) AND c.name = e.col
+OUTER APPLY (SELECT CASE WHEN c.name IS NULL OR TYPE_NAME(c.system_type_id) NOT IN ('varchar', 'char', 'nvarchar', 'nchar') THEN NULL
+                         WHEN c.max_length = -1 THEN -1
+                         WHEN TYPE_NAME(c.system_type_id) IN ('nvarchar', 'nchar') THEN c.max_length / 2 ELSE c.max_length END AS chars) x;
+SELECT tbl, COUNT(*) AS mapped_columns, SUM(CASE WHEN status = 'OK' THEN 1 ELSE 0 END) AS ok,
+       CASE WHEN MAX(status) = 'MISSING TABLE' THEN 'MISSING TABLE'
+            WHEN SUM(CASE WHEN status = 'OK' THEN 0 ELSE 1 END) > 0 THEN 'WRONG: see the rows below' ELSE 'OK' END AS status
+FROM @res GROUP BY tbl ORDER BY tbl;
+SELECT tbl, col, expected, actual, status FROM @res WHERE status NOT IN ('OK', 'MISSING TABLE')
+UNION ALL SELECT N'-', N'-', N'-', N'-', N'OK: every mapped column fits' WHERE NOT EXISTS (SELECT 1 FROM @res WHERE status <> 'OK');
+
+PRINT '== 4. Columns outside the mapping that block rows created on PostgreSQL (NOT NULL, no default)';
+DECLARE @ins TABLE (tbl SYSNAME, col SYSNAME);
+INSERT INTO @ins VALUES
+    {inserted};
+SELECT t.name AS tbl, c.name AS col, TYPE_NAME(c.user_type_id) AS type_name,
+       'BLOCKS: new rows from PostgreSQL become inbox errors' AS status
+FROM sys.columns c JOIN sys.tables t ON t.object_id = c.object_id
+WHERE t.object_id IN ({", ".join(f"OBJECT_ID(N'{MSS}.{n}')" for n in ins_tables)})
+  AND c.is_nullable = 0 AND c.default_object_id = 0 AND c.is_identity = 0 AND c.is_computed = 0
+  AND TYPE_NAME(c.system_type_id) <> 'timestamp'
+  AND NOT EXISTS (SELECT 1 FROM @ins i WHERE i.tbl = t.name AND i.col = c.name)
+UNION ALL
+SELECT N'-', N'-', N'-', 'OK: none'
+WHERE NOT EXISTS (SELECT 1 FROM sys.columns c JOIN sys.tables t ON t.object_id = c.object_id
+                  WHERE t.object_id IN ({", ".join(f"OBJECT_ID(N'{MSS}.{n}')" for n in ins_tables)})
+                    AND c.is_nullable = 0 AND c.default_object_id = 0 AND c.is_identity = 0 AND c.is_computed = 0
+                    AND TYPE_NAME(c.system_type_id) <> 'timestamp'
+                    AND NOT EXISTS (SELECT 1 FROM @ins i WHERE i.tbl = t.name AND i.col = c.name));
+
+PRINT '== 5. Sync keys: unique, IDENTITY as tables.json says, IDENTITY counter below {PG_RANGE} (the range of PostgreSQL)';
+CREATE TABLE #keystats (tbl SYSNAME, duplicate_keys INT);
+{key_stats}
+DECLARE @keys TABLE (tbl SYSNAME, keycol SYSNAME, expect_identity BIT);
+INSERT INTO @keys VALUES
+    {keys};
+SELECT k.tbl, k.keycol, c.is_identity AS key_is_identity, k.expect_identity, s.duplicate_keys,
+       CAST(IDENT_CURRENT(N'{MSS}.' + QUOTENAME(k.tbl)) AS BIGINT) AS identity_now,
+       CASE WHEN c.name IS NULL THEN 'MISSING'
+            WHEN c.is_identity <> k.expect_identity THEN 'WRONG: set mssql_key_identity in tables.json'
+            WHEN s.duplicate_keys > 0 THEN 'WRONG: duplicate keys; changes from PostgreSQL to them become inbox errors'
+            WHEN c.is_identity = 1 AND IDENT_CURRENT(N'{MSS}.' + QUOTENAME(k.tbl)) >= {PG_RANGE}
+                 THEN 'WRONG: the IDENTITY counter reaches the PostgreSQL range'
+            WHEN NOT EXISTS (SELECT 1 FROM sys.indexes i JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+                             WHERE i.object_id = c.object_id AND i.is_unique = 1 AND ic.column_id = c.column_id
+                               AND (SELECT COUNT(*) FROM sys.index_columns x WHERE x.object_id = i.object_id AND x.index_id = i.index_id AND x.is_included_column = 0) = 1)
+                 THEN 'REVIEW: no unique index on the key (no duplicates today)'
+            ELSE 'OK' END AS status
+FROM @keys k
+LEFT JOIN sys.columns c ON c.object_id = OBJECT_ID(N'{MSS}.' + QUOTENAME(k.tbl)) AND c.name = k.keycol
+LEFT JOIN #keystats s ON s.tbl = k.tbl;
+DROP TABLE #keystats;
+
+PRINT '== 6. Existing triggers on the synced tables';
+SELECT OBJECT_NAME(parent_id) AS tbl, name, is_instead_of_trigger, is_disabled,
+       CASE WHEN name LIKE 'tr[_]%[_]wajar[_]ob' THEN 'OK: outbox flow (already installed)'
+            WHEN name LIKE 'tr[_]%[_]wajar[_]cdc' THEN 'WRONG: trigger of the old db_login flow; remove it first'
+            WHEN is_instead_of_trigger = 1 THEN 'REVIEW: changes from PostgreSQL also pass through it'
+            ELSE 'REVIEW: also fires for changes from PostgreSQL' END AS status
+FROM sys.triggers WHERE parent_id IN ({objs})
+UNION ALL
+SELECT N'-', N'-', NULL, NULL, 'OK: none' WHERE NOT EXISTS (SELECT 1 FROM sys.triggers WHERE parent_id IN ({objs}));
+
+PRINT '== 7. Names the outbox flow uses, and CDC left on the business tables by the old flow';
+SELECT N'schema {SYNC}' AS object, CASE WHEN SCHEMA_ID(N'{SYNC}') IS NULL THEN 'OK: absent (setup creates it)' ELSE 'OK: exists (setup re-run)' END AS status
+UNION ALL
+SELECT N'Agent job ' + j.name, CASE WHEN EXISTS (SELECT 1 FROM msdb.dbo.sysjobs s WHERE s.name = j.name) THEN 'OK: exists (setup re-run)' ELSE 'OK: absent (setup creates it)' END
+FROM (VALUES (N'{SYNC}_cleanup_{MSDB}'), (N'{SYNC}_retry_{MSDB}')) j(name);
+IF EXISTS (SELECT 1 FROM sys.databases WHERE name = DB_NAME() AND is_cdc_enabled = 1)
+    EXEC (N'SELECT OBJECT_NAME(source_object_id) AS tbl, capture_instance,
+                ''REVIEW: CDC on a business table (old flow); disable it when the old flow is retired'' AS status
+            FROM cdc.change_tables WHERE source_object_id IN ({objs.replace("'", "''")})');
+
+PRINT '== 8. Current login (setup needs sysadmin: CDC, Agent jobs, the sink login)';
+SELECT ORIGINAL_LOGIN() AS login, IS_SRVROLEMEMBER('sysadmin') AS is_sysadmin,
+       CASE WHEN IS_SRVROLEMEMBER('sysadmin') = 1 THEN 'OK' ELSE 'WRONG: setup needs sysadmin' END AS status;
+"""
+
+
+def ready_pg(tables):
+    names = [t["pg"] for t in tables]
+    regs = ", ".join(f"to_regclass('{PGS}.{n}')" for n in names)
+    exp = ",\n        ".join(f"('{t['pg']}', '{c[1]}', '{pg_expect(c)[0]}', {null(pg_expect(c)[1])})" for t in tables for c in cols(t))
+
+    def ins_cols(t):
+        name = [c[1] for c in cols(t)]
+        extra = [x for x in (t["ts"][1], t["usr"][1]) if x in t["pg_extra"] and x not in name]
+        return name + extra
+    inserted = ",\n        ".join(f"('{t['pg']}', '{c}')" for t in tables for c in ins_cols(t))
+    keys = ",\n        ".join(f"('{t['pg']}', '{t['key'][1]}', {'true' if t['pg_key_identity'] else 'false'})" for t in tables)
+    return f"""{HEADER}-- Readiness check for the PostgreSQL side of the outbox flow. Read-only: changes nothing.
+-- Run with psql as the admin role before setup and send the results to the CDC implementer:
+--   psql -h <host> -p <port> -U <admin> -d {PG['db']} -f postgres-00-readiness.sql
+-- Look for WRONG, MISSING, BLOCKS, RESTART and REVIEW in the status columns.
+\\set QUIET on
+\\pset footer off
+\\echo '== 1. Server settings'
+SELECT 'server_version' AS setting, current_setting('server_version') AS value,
+       CASE WHEN current_setting('server_version_num')::int < 140000 THEN 'WRONG: needs 14 or newer' ELSE 'OK' END AS status
+UNION ALL
+SELECT 'wal_level', setting,
+       CASE WHEN setting <> 'logical' THEN 'RESTART: set wal_level = logical and restart'
+            WHEN pending_restart THEN 'RESTART: a change is pending' ELSE 'OK' END
+FROM pg_settings WHERE name = 'wal_level'
+UNION ALL
+SELECT 'replication slots used / max', (SELECT count(*) FROM pg_replication_slots) || ' / ' || current_setting('max_replication_slots'),
+       CASE WHEN (SELECT count(*) FROM pg_replication_slots) < current_setting('max_replication_slots')::int
+            THEN 'OK' ELSE 'RESTART: no free slot; raise max_replication_slots' END
+UNION ALL
+SELECT 'wal senders used / max', (SELECT count(*) FROM pg_stat_replication) || ' / ' || current_setting('max_wal_senders'),
+       CASE WHEN (SELECT count(*) FROM pg_stat_replication) < current_setting('max_wal_senders')::int
+            THEN 'OK' ELSE 'RESTART: no free wal sender; raise max_wal_senders' END
+UNION ALL
+SELECT 'max_slot_wal_keep_size', current_setting('max_slot_wal_keep_size', true),
+       CASE WHEN current_setting('max_slot_wal_keep_size', true) = '-1'
+            THEN 'REVIEW: unlimited; a stopped connector can fill the disk' ELSE 'OK' END
+UNION ALL
+SELECT 'pg_cron', COALESCE((SELECT extversion FROM pg_extension WHERE extname = 'pg_cron'), 'not installed'),
+       CASE WHEN EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_cron') THEN 'OK'
+            ELSE 'OK: schedule cleanup and retry with cron instead' END;
+
+\\echo '== 2. Tables and mapped columns. The outbox copies each column with the type in tables.json:'
+\\echo '   a business column longer or of another type makes application writes fail once the trigger is on.'
+CREATE TEMP TABLE wajar_ready_cols AS
+WITH e(tbl, col, typ, len) AS (VALUES
+        {exp})
+SELECT e.tbl, e.col, e.typ || COALESCE('(' || e.len || ')', '') AS expected,
+       format_type(a.atttypid, a.atttypmod) AS actual,
+       CASE WHEN to_regclass('{PGS}.' || quote_ident(e.tbl)) IS NULL THEN 'MISSING TABLE'
+            WHEN a.attname IS NULL THEN 'MISSING COLUMN'
+            WHEN e.len IS NOT NULL AND a.atttypid NOT IN ('varchar'::regtype, 'bpchar'::regtype)
+                 THEN 'WRONG: type differs; fix tables.json'
+            WHEN e.len IS NOT NULL AND (a.atttypmod < 0 OR a.atttypmod - 4 > e.len) THEN 'WRONG: longer than tables.json; fix tables.json'
+            WHEN e.len IS NOT NULL THEN 'OK'
+            WHEN a.atttypid::regtype::text = e.typ
+              OR (e.typ = 'integer' AND a.atttypid = 'smallint'::regtype)
+              OR (e.typ = 'double precision' AND a.atttypid IN ('real'::regtype, 'integer'::regtype, 'smallint'::regtype)) THEN 'OK'
+            ELSE 'WRONG: type differs; fix tables.json' END AS status
+FROM e LEFT JOIN pg_attribute a
+  ON a.attrelid = to_regclass('{PGS}.' || quote_ident(e.tbl)) AND a.attname = e.col AND a.attnum > 0 AND NOT a.attisdropped;
+SELECT tbl, count(*) AS mapped_columns, count(*) FILTER (WHERE status = 'OK') AS ok,
+       CASE WHEN bool_or(status = 'MISSING TABLE') THEN 'MISSING TABLE'
+            WHEN bool_or(status <> 'OK') THEN 'WRONG: see the rows below' ELSE 'OK' END AS status
+FROM wajar_ready_cols GROUP BY tbl ORDER BY tbl;
+SELECT tbl, col, expected, actual, status FROM wajar_ready_cols WHERE status NOT IN ('OK', 'MISSING TABLE')
+UNION ALL SELECT '-', '-', '-', '-', 'OK: every mapped column fits'
+WHERE NOT EXISTS (SELECT 1 FROM wajar_ready_cols WHERE status <> 'OK');
+DROP TABLE wajar_ready_cols;
+
+\\echo '== 3. Columns outside the mapping that block rows created on SQL Server (NOT NULL, no default)'
+WITH i(tbl, col) AS (VALUES
+        {inserted}),
+b AS (SELECT c.relname AS tbl, a.attname AS col, format_type(a.atttypid, a.atttypmod) AS type
+      FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+      WHERE a.attrelid IN ({regs}) AND a.attnum > 0 AND NOT a.attisdropped
+        AND a.attnotnull AND NOT a.atthasdef AND a.attidentity = '' AND a.attgenerated = ''
+        AND NOT EXISTS (SELECT 1 FROM i WHERE i.tbl = c.relname AND i.col = a.attname))
+SELECT tbl, col, type, 'BLOCKS: new rows from SQL Server become inbox errors' AS status FROM b
+UNION ALL SELECT '-', '-', '-', 'OK: none' WHERE NOT EXISTS (SELECT 1 FROM b);
+
+\\echo '== 4. Sync keys: unique index (the inbox upserts on it), NOT NULL, identity as tables.json says'
+WITH k(tbl, keycol, expect_identity) AS (VALUES
+        {keys})
+SELECT k.tbl, k.keycol, a.attidentity <> '' AS key_is_identity, k.expect_identity,
+       CASE WHEN a.attname IS NULL THEN 'MISSING'
+            WHEN NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = a.attrelid AND i.indisunique AND i.indnkeyatts = 1
+                                                      AND i.indkey[0] = a.attnum AND i.indpred IS NULL)
+                 THEN 'WRONG: the key needs a unique index'
+            WHEN NOT a.attnotnull THEN 'WRONG: the key must be NOT NULL'
+            WHEN (a.attidentity <> '') <> k.expect_identity THEN 'WRONG: set pg_key_identity in tables.json'
+            ELSE 'OK' END AS status
+FROM k LEFT JOIN pg_attribute a
+  ON a.attrelid = to_regclass('{PGS}.' || quote_ident(k.tbl)) AND a.attname = k.keycol AND NOT a.attisdropped;
+
+\\echo '== 5. Existing triggers on the synced tables'
+WITH t AS (SELECT c.relname AS tbl, t.tgname,
+                  CASE WHEN t.tgname = 'zz_wajar_ob' THEN 'OK: outbox flow (already installed)'
+                       WHEN t.tgname = 'zz_wajar_cdc' THEN 'WRONG: trigger of the old db_login flow; remove it first'
+                       ELSE 'REVIEW: also fires for changes from SQL Server' END AS status
+           FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+           WHERE NOT t.tgisinternal AND t.tgrelid IN ({regs}))
+SELECT * FROM t UNION ALL SELECT '-', '-', 'OK: none' WHERE NOT EXISTS (SELECT 1 FROM t);
+
+\\echo '== 6. Names the outbox flow uses, and slots left by the old flow (a slot nobody reads keeps WAL)'
+SELECT 'schema {SYNC}' AS object,
+       CASE WHEN to_regnamespace('{SYNC}') IS NULL THEN 'OK: absent (setup creates it)' ELSE 'OK: exists (setup re-run)' END AS status
+UNION ALL
+SELECT 'publication {OB['pub']}',
+       CASE WHEN EXISTS (SELECT 1 FROM pg_publication WHERE pubname = '{OB['pub']}') THEN 'OK: exists (setup re-run)'
+            ELSE 'OK: absent (setup creates it)' END
+UNION ALL
+SELECT 'slot ' || slot_name || ' (' || COALESCE(pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)), '0 bytes') || ' WAL kept)',
+       CASE WHEN slot_name = '{OB['slot']}' THEN 'OK: exists (the connector created it)'
+            WHEN NOT active THEN 'REVIEW: inactive slot keeps WAL; drop it if unused'
+            ELSE 'OK: in use by another consumer' END
+FROM pg_replication_slots WHERE database = current_database();
+
+\\echo '== 7. Current role (setup needs a superuser, or: owner of the tables, CREATE on the database, CREATEROLE + REPLICATION)'
+SELECT current_user AS role, r.rolsuper, r.rolcreaterole, r.rolreplication,
+       has_database_privilege(current_database(), 'CREATE') AS can_create_schema,
+       (SELECT count(*) FROM pg_class c WHERE c.oid IN ({regs}) AND pg_has_role(c.relowner, 'USAGE')) AS tables_owned,
+       CASE WHEN r.rolsuper THEN 'OK'
+            WHEN (SELECT count(*) FROM pg_class c WHERE c.oid IN ({regs}) AND pg_has_role(c.relowner, 'USAGE')) < {len(names)}
+                 THEN 'WRONG: must own the {len(names)} tables (or be superuser)'
+            WHEN NOT has_database_privilege(current_database(), 'CREATE') THEN 'WRONG: needs CREATE on the database'
+            WHEN NOT (r.rolcreaterole AND r.rolreplication) AND NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'debezium_replication')
+                 THEN 'WRONG: needs CREATEROLE + REPLICATION to create debezium_replication (or create it beforehand)'
+            ELSE 'OK' END AS status
+FROM pg_roles r WHERE r.rolname = current_user;
+"""
+
+
 def main():
     want = sys.argv[1:]
     tables = [t for t in M["tables"] if not want or t["short"] in want]
     if want and len(tables) != len(want):
         sys.exit(f"unknown table(s): {set(want) - {t['short'] for t in tables}}")
+    out("sql/mssql-00-readiness.sql", ready_mssql(tables))
+    out("sql/postgres-00-readiness.sql", ready_pg(tables))
     out("sql/mssql-10-outbox.sql", mssql(tables))
     out("sql/postgres-10-outbox.sql", pg(tables))
     out("configs/source/wajar-ob-mssql-source.json", json.dumps(mssql_source(tables), indent=4))

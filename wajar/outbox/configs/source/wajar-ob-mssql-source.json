@@ -1,0 +1,30 @@
+{
+    "name": "wajar-ob-mssql-source",
+    "config": {
+        "connector.class": "io.debezium.connector.sqlserver.SqlServerConnector",
+        "tasks.max": "1",
+        "database.hostname": "${env:CONNECT_MSSQL_HOST}",
+        "database.port": "${env:CONNECT_MSSQL_PORT}",
+        "database.user": "${env:MSSQL_USER}",
+        "database.password": "${env:MSSQL_USER_PASSWORD}",
+        "database.names": "${env:MSSQL_DB}",
+        "database.encrypt": "${env:MSSQL_ENCRYPT}",
+        "database.trustServerCertificate": "true",
+        "topic.prefix": "mssql-wajar-ob",
+        "table.include.list": "wajar_sync.out_Wajar_RefProgPembelajaran,wajar_sync.out_Wajar_RefJnsEviden,wajar_sync.out_Wajar_Pembelajaran,wajar_sync.out_Wajar_Pembelajaran_Tgl,wajar_sync.out_Wajar_Pembelajaran_Eviden,wajar_sync.out_Wajar_Pembelajaran_Migrasi,wajar_sync.out_kursusenrollwajar,wajar_sync.out_users",
+        "skipped.operations": "u,d,t",
+        "schema.history.internal.kafka.bootstrap.servers": "${env:CONNECT_KAFKA_BOOTSTRAP}",
+        "schema.history.internal.kafka.topic": "schema-changes.mssql.wajar-ob",
+        "decimal.handling.mode": "double",
+        "time.precision.mode": "connect",
+        "transforms": "wib",
+        "transforms.wib.type": "io.debezium.transforms.TimezoneConverter",
+        "transforms.wib.converted.timezone": "Asia/Jakarta",
+        "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+        "key.converter.schemas.enable": "true",
+        "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+        "value.converter.schemas.enable": "true",
+        "NOTE skipped.operations": "The outbox is insert-only; its retention deletes are not replicated.",
+        "NOTE transforms.wib": "SQL Server datetime values are WIB wall-clock time; TimezoneConverter sends them as instants (10:00 WIB = 03:00 UTC). cdc_ts is epoch ms and is not touched."
+    }
+}

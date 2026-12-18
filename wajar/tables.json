@@ -15,6 +15,7 @@
     "pg_key_identity: the PostgreSQL key column is an identity column; setup moves it to its range.",
     "to_pg_checks: rows PostgreSQL would reject; ksqlDB routes them to the table's DLQ instead.",
     "to_mssql_deletes: false = deletes on PostgreSQL are not copied to SQL Server.",
+    "to_mssql_inserts: false = (outbox flow) rows new on PostgreSQL are not created on SQL Server; the SQL Server inbox marks them error (retryable).",
     "mssql.time_zone / time_zone_windows: the zone SQL Server's applications write datetime values in",
     "(IANA name for the Debezium source, Windows name for the trigger). Asia/Jakarta = SE Asia Standard Time (WIB).",
     "Use Etc/UTC and UTC when the applications write UTC."
@@ -240,6 +241,7 @@
         ["luser", "luser", "varchar(100)"]
       ],
       "to_pg_checks": [{"column": "npp", "not_null": true, "max_len": 8}],
+      "to_mssql_inserts": false,
       "to_mssql_deletes": false
     }
   ]

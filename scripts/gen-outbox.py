@@ -4,8 +4,8 @@
     python3 scripts/gen-outbox.py              # all tables in tables.json
     python3 scripts/gen-outbox.py pemb prog    # selected tables (short names)
 
-Writes wajar/outbox/sql, wajar/outbox/configs and wajar/test (test copies of the business tables, for
-simulation only). The flow changes no column of a business table:
+Writes wajar/outbox/sql, wajar/outbox/configs and wajar/init (the business tables, for
+development and Docker; the client already has them). The flow changes no column of a business table:
 
   application write -> AFTER trigger on the business table -> wajar_sync.out_<table> (outbox)
   Debezium reads only the outbox tables -> Kafka -> JDBC sink -> wajar_sync.in_<table> (inbox) on the
@@ -1078,8 +1078,8 @@ FROM pg_roles r WHERE r.rolname = current_user;
 """
 
 
-FIXTURE_HEADER = HEADER.split("\n")[0] + "\n"
-PG_FIXTURE_COLUMNS = {  # the target's technical columns, as the PDF lists them
+INIT_HEADER = HEADER.split("\n")[0] + "\n"
+PG_STD_COLUMNS = {  # the target's technical columns, as the PDF lists them
     "id": "integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY",
     "fdate": "timestamptz NOT NULL DEFAULT now()",
     "fuser": "varchar(100) NOT NULL DEFAULT 'system'",
@@ -1090,17 +1090,17 @@ PG_FIXTURE_COLUMNS = {  # the target's technical columns, as the PDF lists them
 
 
 # =============================================================================
-# Fixtures (simulation only)
+# Business tables, for servers that do not have them (scripts/init-db.sh)
 # =============================================================================
-def fixtures():
-    ms = FIXTURE_HEADER + f"""-- SIMULATION ONLY: test copies of the eight SQL Server tables, built from the PDF mapping.
+def business_tables():
+    ms = INIT_HEADER + f"""-- The eight SQL Server business tables, empty, built from the mapping document. For development and Docker.
 -- Never run this on the client's server. Creates the database when missing.
 IF DB_ID(N'{MSDB}') IS NULL CREATE DATABASE [{MSDB}];
 GO
 USE [{MSDB}];
 GO
 """
-    pg = FIXTURE_HEADER + f"""-- SIMULATION ONLY: test copies of the eight PostgreSQL tables (PDF, migrations 000001-000009).
+    pg = INIT_HEADER + f"""-- The eight PostgreSQL business tables, empty (mapping document, migrations 000001-000009). For development and Docker.
 -- Never run this on the client's database. Create the database first: createdb {PG['db']}
 """
     for t in M["tables"]:
@@ -1123,7 +1123,7 @@ GO
         pcols, seen = [], set()
         for name in t["pg_extra"]:
             if name == "id":
-                pcols.append("id " + PG_FIXTURE_COLUMNS["id"])
+                pcols.append("id " + PG_STD_COLUMNS["id"])
                 seen.add("id")
         for c in t["columns"]:
             name = c[1]
@@ -1131,7 +1131,7 @@ GO
                 continue
             seen.add(name)
             if name in t["pg_extra"]:
-                pcols.append(f"{name} {PG_FIXTURE_COLUMNS[name]}")
+                pcols.append(f"{name} {PG_STD_COLUMNS[name]}")
                 continue
             ty = pg_type(c)
             if name == t["key"][1]:
@@ -1146,7 +1146,7 @@ GO
                 pcols.append(f"{name} {ty}")
         for name in t["pg_extra"]:
             if name not in seen:
-                pcols.append(f"{name} {PG_FIXTURE_COLUMNS[name]}")
+                pcols.append(f"{name} {PG_STD_COLUMNS[name]}")
                 seen.add(name)
         for fk in t.get("pg_fk", []):
             pcols.append(f"FOREIGN KEY ({fk[0]}) REFERENCES {PGS}.{fk[1]} ({fk[2]})")
@@ -1169,9 +1169,9 @@ def main():
         for d in ("to-pg", "to-mssql"):
             s = sink(t, d)
             out(f"configs/sink/{s['name']}.json", json.dumps(s, indent=4))
-    ms_fixture, pg_fixture = fixtures()
-    out("../test/mssql-fixture.sql", ms_fixture)
-    out("../test/postgres-fixture.sql", pg_fixture)
+    ms_tables, pg_tables = business_tables()
+    out("../init/mssql-01-tables.sql", ms_tables)
+    out("../init/postgres-01-tables.sql", pg_tables)
 
 
 if __name__ == "__main__":

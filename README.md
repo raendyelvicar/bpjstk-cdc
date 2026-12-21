@@ -56,7 +56,8 @@ first.
 export APP_ENV=docker
 docker compose --env-file .env.docker up -d --build
 curl -s localhost:8083/ | jq .          # Connect returns its version once it is ready
-bash scripts/setup-db.sh --fixtures     # test tables, then the outbox and inbox
+bash scripts/init-db.sh                 # databases, empty business tables, logins
+bash scripts/setup-db.sh                # outbox and inbox
 bash scripts/register-connectors.sh
 ```
 
@@ -93,9 +94,9 @@ Stop with `docker compose --env-file .env.docker down`; add `-v` to delete all d
 ```
 wajar/tables.json     Tables and column mapping: the source for everything generated
 wajar/outbox/         Generated SQL and connector configs, and the main README
-wajar/test/           Generated test copies of the business tables (simulation only)
-scripts/              env.sh (settings), check-ready.sh, setup-db.sh, register-connectors.sh,
-                      render-config.sh, gen-outbox.py (generator)
+wajar/init/           Generated business tables, for servers that do not have them
+scripts/              env.sh (settings), init-db.sh, check-ready.sh, setup-db.sh,
+                      register-connectors.sh, render-config.sh, gen-outbox.py (generator)
 tests/test_outbox.py  End-to-end tests
 docker-compose.yaml   Docker stack; Dockerfile.connect adds the JDBC sink to Debezium Connect
 ```

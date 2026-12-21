@@ -2,7 +2,7 @@
   "_readme": [
     "Source of truth for the WAJAR active-active CDC setup. Edit this file, then run",
     "  python3 scripts/gen-outbox.py",
-    "to regenerate wajar/outbox and wajar/test. Never edit generated files by hand.",
+    "to regenerate wajar/outbox and wajar/init. Never edit generated files by hand.",
     "Taken from 'Skema database dan mapping migrasi service WAJAR' (14 Desember 2026).",
     "SQL Server names and types there are partly approximate (~, *). Run",
     "wajar/outbox/sql/mssql-00-readiness.sql on the real server and fix any MISSING column here first.",

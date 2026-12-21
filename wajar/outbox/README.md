@@ -61,6 +61,7 @@ In schema `wajar_sync`, on both databases:
 | `out_<table>` (8) | Outbox: one row per local change. The only tables Debezium reads. |
 | `in_<table>` (8) | Inbox: changes from the other side, with `cdc_result`, `cdc_error` and `cdc_attempts`. |
 | `row_meta` | Last change per row. Never cleaned up. |
+| `heartbeat` (PostgreSQL only) | One row, updated every minute by the source connector so its replication slot keeps moving. |
 | `inbox_errors` | View over the errors of all eight inboxes. |
 | `retry_errors`, `cleanup` | Run on a schedule, see below. |
 
@@ -71,7 +72,7 @@ Outside that schema:
 - The identity sequences of `prog`, `pemb`, `pemb_tgl` and `pemb_eviden` on PostgreSQL move to
   1,000,000,000, so new keys do not collide with SQL Server's. This changes sequences, not columns.
 - SQL Server: CDC enabled on the database and on the outbox tables only; two Agent jobs; the sink login.
-- PostgreSQL: publication `wajar_ob_publication` (outbox tables only) and role `debezium_replication`.
+- PostgreSQL: publication `wajar_ob_publication` (outbox tables and heartbeat only) and role `debezium_replication`.
   Debezium creates the slot `wajar_ob_slot` when the source first starts.
 
 Kafka Connect runs 18 connectors:
@@ -85,7 +86,8 @@ Kafka Connect runs 18 connectors:
 
 In connector names `_` in the short name becomes `-`, e.g. `wajar-ob-to-pg-pemb-tgl`. A record that
 cannot be written to the inbox goes to `dlq.wajar-ob.to-pg.<table>` or `dlq.wajar-ob.to-mssql.<table>`;
-these are normally empty.
+these are normally empty. The heartbeat also writes to
+`__debezium-heartbeat.pg-wajar-ob`; if the cluster does not create topics by itself, create it too.
 
 Accounts:
 
@@ -139,7 +141,7 @@ bash scripts/register-connectors.sh
 4. Without pg_cron, schedule the two PostgreSQL jobs (see Retention and schedules).
 
 **Update:** re-run `scripts/setup-db.sh`. It is safe to re-run and keeps the data in the outboxes and
-inboxes. Register the connectors again only if their configs changed. Do it at a quiet time: each
+inboxes. Register the connectors again only if their configs changed, after the setup. Do it at a quiet time: each
 PostgreSQL trigger is dropped and created again, and a write in between would not be recorded.
 
 ### Readiness check
@@ -208,8 +210,8 @@ also gone after 3 days; copy the rows elsewhere if an audit needs them.
 
 ## Tests
 
-`tests/test_outbox.py` runs O-01 to O-22 end to end: both directions on every table, conflicts, loopback,
-deletes, errors and retries, retention, several changes in one millisecond, and redelivery. Pass test
+`tests/test_outbox.py` runs O-01 to O-23 end to end: both directions on every table, conflicts, loopback,
+deletes, errors and retries, retention, several changes in one millisecond, redelivery and the heartbeat. Pass test
 names to run only those, e.g. `tests/test_outbox.py O-21`.
 
 It writes test rows and deletes them at the end, and also deletes **all** inbox rows in error. It refuses
@@ -233,6 +235,9 @@ localhost, and `APP_ENV=local` (the default) is such a server: set `APP_ENV=dock
 - If a business table gains a column to sync, or a synced column gets longer, update `tables.json`,
   regenerate and adjust the outbox and inbox tables: the setup creates missing tables but does not add
   or alter data columns in existing ones.
+- While the PostgreSQL source is stopped or failed, its slot keeps all WAL of the server and can fill the
+  disk. Monitor `pg_replication_slots`, or set `max_slot_wal_keep_size`. When you remove the connector for
+  good, also drop the slot: `SELECT pg_drop_replication_slot('wajar_ob_slot');`.
 - A source connector that is down longer than the retention loses changes.
 - Changing `users.npp` on SQL Server is sent as a delete of the old `npp` and an insert of the new one.
   On PostgreSQL, changing a sync key is refused.

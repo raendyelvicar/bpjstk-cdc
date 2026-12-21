@@ -1234,13 +1234,18 @@ BEGIN
   END IF;
 END $$;
 
--- Publication with the outbox tables only (the business tables are not captured).
+-- Heartbeat: the source updates this row every minute. Without it the replication slot moves only when an
+-- outbox changes, and a quiet WAJAR database on a busy server makes PostgreSQL keep WAL until the disk is full.
+CREATE TABLE IF NOT EXISTS wajar_sync.heartbeat (id smallint PRIMARY KEY CHECK (id = 1), beat_at timestamptz NOT NULL);
+INSERT INTO wajar_sync.heartbeat VALUES (1, now()) ON CONFLICT DO NOTHING;
+
+-- Publication with the outbox tables and the heartbeat only (the business tables are not captured).
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'wajar_ob_publication') THEN
-    CREATE PUBLICATION wajar_ob_publication FOR TABLE wajar_sync.out_wajar_ref_prog_pembelajaran, wajar_sync.out_ref_wajar_jenis_eviden, wajar_sync.out_trans_wajar_pembelajaran, wajar_sync.out_trans_wajar_pembelajaran_tanggal, wajar_sync.out_trans_wajar_pembelajaran_eviden, wajar_sync.out_trans_wajar_pembelajaran_migrasi, wajar_sync.out_map_wajar_kursus_enroll, wajar_sync.out_ref_pegawai;
+    CREATE PUBLICATION wajar_ob_publication FOR TABLE wajar_sync.out_wajar_ref_prog_pembelajaran, wajar_sync.out_ref_wajar_jenis_eviden, wajar_sync.out_trans_wajar_pembelajaran, wajar_sync.out_trans_wajar_pembelajaran_tanggal, wajar_sync.out_trans_wajar_pembelajaran_eviden, wajar_sync.out_trans_wajar_pembelajaran_migrasi, wajar_sync.out_map_wajar_kursus_enroll, wajar_sync.out_ref_pegawai, wajar_sync.heartbeat;
   ELSE
-    ALTER PUBLICATION wajar_ob_publication SET TABLE wajar_sync.out_wajar_ref_prog_pembelajaran, wajar_sync.out_ref_wajar_jenis_eviden, wajar_sync.out_trans_wajar_pembelajaran, wajar_sync.out_trans_wajar_pembelajaran_tanggal, wajar_sync.out_trans_wajar_pembelajaran_eviden, wajar_sync.out_trans_wajar_pembelajaran_migrasi, wajar_sync.out_map_wajar_kursus_enroll, wajar_sync.out_ref_pegawai;
+    ALTER PUBLICATION wajar_ob_publication SET TABLE wajar_sync.out_wajar_ref_prog_pembelajaran, wajar_sync.out_ref_wajar_jenis_eviden, wajar_sync.out_trans_wajar_pembelajaran, wajar_sync.out_trans_wajar_pembelajaran_tanggal, wajar_sync.out_trans_wajar_pembelajaran_eviden, wajar_sync.out_trans_wajar_pembelajaran_migrasi, wajar_sync.out_map_wajar_kursus_enroll, wajar_sync.out_ref_pegawai, wajar_sync.heartbeat;
   END IF;
 END $$;
 
@@ -1253,6 +1258,7 @@ BEGIN
 END $$;
 GRANT USAGE ON SCHEMA wajar_sync TO debezium_replication;
 GRANT SELECT ON wajar_sync.out_wajar_ref_prog_pembelajaran, wajar_sync.out_ref_wajar_jenis_eviden, wajar_sync.out_trans_wajar_pembelajaran, wajar_sync.out_trans_wajar_pembelajaran_tanggal, wajar_sync.out_trans_wajar_pembelajaran_eviden, wajar_sync.out_trans_wajar_pembelajaran_migrasi, wajar_sync.out_map_wajar_kursus_enroll, wajar_sync.out_ref_pegawai TO debezium_replication;
+GRANT SELECT, UPDATE ON wajar_sync.heartbeat TO debezium_replication;
 -- Sink role: writes the inbox only; the inbox triggers apply changes as the owner (SECURITY DEFINER).
 GRANT USAGE ON SCHEMA wajar_sync TO :"sink_user";
 GRANT SELECT, INSERT, UPDATE ON wajar_sync.in_wajar_ref_prog_pembelajaran, wajar_sync.in_ref_wajar_jenis_eviden, wajar_sync.in_trans_wajar_pembelajaran, wajar_sync.in_trans_wajar_pembelajaran_tanggal, wajar_sync.in_trans_wajar_pembelajaran_eviden, wajar_sync.in_trans_wajar_pembelajaran_migrasi, wajar_sync.in_map_wajar_kursus_enroll, wajar_sync.in_ref_pegawai TO :"sink_user";

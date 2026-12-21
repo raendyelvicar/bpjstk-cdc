@@ -12,6 +12,8 @@
         "publication.name": "wajar_ob_publication",
         "publication.autocreate.mode": "disabled",
         "slot.name": "wajar_ob_slot",
+        "heartbeat.interval.ms": "60000",
+        "heartbeat.action.query": "UPDATE wajar_sync.heartbeat SET beat_at = now() WHERE id = 1",
         "topic.prefix": "pg-wajar-ob",
         "table.include.list": "wajar_sync.out_wajar_ref_prog_pembelajaran,wajar_sync.out_ref_wajar_jenis_eviden,wajar_sync.out_trans_wajar_pembelajaran,wajar_sync.out_trans_wajar_pembelajaran_tanggal,wajar_sync.out_trans_wajar_pembelajaran_eviden,wajar_sync.out_trans_wajar_pembelajaran_migrasi,wajar_sync.out_map_wajar_kursus_enroll,wajar_sync.out_ref_pegawai",
         "skipped.operations": "u,d,t",

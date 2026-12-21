@@ -34,7 +34,7 @@ if info=$(curl -sSf ${CA[@]+"${CA[@]}"} "$CONNECT_URL/" 2>&1); then
   for c in io.debezium.connector.sqlserver.SqlServerConnector io.debezium.connector.postgresql.PostgresConnector \
            io.debezium.connector.jdbc.JdbcSinkConnector io.debezium.transforms.ExtractNewRecordState \
            io.debezium.transforms.TimezoneConverter org.apache.kafka.connect.transforms.ReplaceField\$Value; do
-    v=$(jq -r --arg c "$c" '[.[] | select(.class == $c) | .version] | first // empty' <<<"$plugins")
+    v=$(jq -r --arg c "$c" '[.[] | select(.class == $c) | .version // "present, no version"] | unique | join("; ")' <<<"$plugins")
     printf '  %-60s %s\n' "$c" "${v:-MISSING}"
   done
   echo "  existing connectors: $(curl -sSf ${CA[@]+"${CA[@]}"} "$CONNECT_URL/connectors" | jq -r 'map(select(startswith("wajar"))) | join(", ") | if . == "" then "none" else . end')"

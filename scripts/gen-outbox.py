@@ -479,13 +479,18 @@ BEGIN
   END IF;
 END $$;
 
--- Publication with the outbox tables only (the business tables are not captured).
+-- Heartbeat: the source updates this row every minute. Without it the replication slot moves only when an
+-- outbox changes, and a quiet WAJAR database on a busy server makes PostgreSQL keep WAL until the disk is full.
+CREATE TABLE IF NOT EXISTS {SYNC}.heartbeat (id smallint PRIMARY KEY CHECK (id = 1), beat_at timestamptz NOT NULL);
+INSERT INTO {SYNC}.heartbeat VALUES (1, now()) ON CONFLICT DO NOTHING;
+
+-- Publication with the outbox tables and the heartbeat only (the business tables are not captured).
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = '{OB['pub']}') THEN
-    CREATE PUBLICATION {OB['pub']} FOR TABLE {outs};
+    CREATE PUBLICATION {OB['pub']} FOR TABLE {outs}, {SYNC}.heartbeat;
   ELSE
-    ALTER PUBLICATION {OB['pub']} SET TABLE {outs};
+    ALTER PUBLICATION {OB['pub']} SET TABLE {outs}, {SYNC}.heartbeat;
   END IF;
 END $$;
 
@@ -498,6 +503,7 @@ BEGIN
 END $$;
 GRANT USAGE ON SCHEMA {SYNC} TO debezium_replication;
 GRANT SELECT ON {outs} TO debezium_replication;
+GRANT SELECT, UPDATE ON {SYNC}.heartbeat TO debezium_replication;
 -- Sink role: writes the inbox only; the inbox triggers apply changes as the owner (SECURITY DEFINER).
 GRANT USAGE ON SCHEMA {SYNC} TO :"sink_user";
 GRANT SELECT, INSERT, UPDATE ON {ins} TO :"sink_user";
@@ -706,6 +712,8 @@ def pg_source(tables):
         "publication.name": OB["pub"],
         "publication.autocreate.mode": "disabled",
         "slot.name": OB["slot"],
+        "heartbeat.interval.ms": "60000",
+        "heartbeat.action.query": f"UPDATE {SYNC}.heartbeat SET beat_at = now() WHERE id = 1",
         "topic.prefix": OB["pg_prefix"],
         "table.include.list": ",".join(f"{SYNC}.out_{t['pg']}" for t in tables),
         "skipped.operations": "u,d,t",

@@ -30,6 +30,7 @@ only unless --allow-remote. Test rows have an NPP starting with 'CDCO'; they are
   O-20  a SQL Server update that changes no value sends nothing
   O-21  several changes of one row within the same millisecond all arrive, both ways
   O-22  a redelivered change is not applied twice: inbox row still there, and after its cleanup
+  O-23  heartbeat: the PostgreSQL slot moves past WAL that has nothing to do with WAJAR
 """
 import datetime as dt
 import json
@@ -260,6 +261,7 @@ def o09():
 
 
 def o10():
+    pg("SELECT wajar_sync.cleanup()")        # rows of earlier runs that just passed the retention
     old_ms = int((time.time() - 4 * 86400) * 1000)
     k = S["scope"]
     ms(f"UPDATE wajar_sync.[out_{T['mssql']}] SET cdc_ts = %s WHERE [{MK}] = %s", old_ms, k)
@@ -591,11 +593,23 @@ def o22():
         assert outbox(dst, k) == 1 and outbox(src, k) == 1, f"{dst}: the redelivery wrote an outbox row"
 
 
+def o23():
+    # Two rounds: after an outbox change the slot moves once more by itself, so one round proves nothing.
+    for n in (1, 2):
+        # WAL that no outbox change follows, like the writes of other databases on the same server.
+        pg("SELECT pg_logical_emit_message(true, 'cdc-test', repeat('x', 100000))")
+        target = pg("SELECT pg_current_wal_lsn()")[0][0]
+        end = time.time() + 150              # heartbeat every 60 s + the worker's offset flush every 60 s
+        while not pg("SELECT confirmed_flush_lsn >= %s::pg_lsn FROM pg_replication_slots WHERE slot_name = 'wajar_ob_slot'", target)[0][0]:
+            assert time.time() < end, f"round {n}: the slot did not move, heartbeat not working"
+            time.sleep(3)
+
+
 TESTS = [("O-01", o01), ("O-02", o02), ("O-03", o03), ("O-04", o04), ("O-05", o05), ("O-06", o06),
          ("O-07", o07), ("O-08", o08), ("O-09", o09), ("O-10", o10), ("O-11", o11),
          ("O-12", o12), ("O-13", o13), ("O-14", o14), ("O-15", o15),
          ("O-16", o16), ("O-17", o17), ("O-18", o18), ("O-19", o19), ("O-20", o20),
-         ("O-21", o21), ("O-22", o22)]
+         ("O-21", o21), ("O-22", o22), ("O-23", o23)]
 
 
 def cleanup():

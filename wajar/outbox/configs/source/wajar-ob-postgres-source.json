@@ -1,0 +1,25 @@
+{
+    "name": "wajar-ob-postgres-source",
+    "config": {
+        "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+        "tasks.max": "1",
+        "database.hostname": "${env:CONNECT_PG_HOST}",
+        "database.port": "${env:CONNECT_PG_PORT}",
+        "database.user": "${env:PG_USER}",
+        "database.password": "${env:PG_USER_PASSWORD}",
+        "database.dbname": "${env:PG_DB}",
+        "plugin.name": "pgoutput",
+        "publication.name": "wajar_ob_publication",
+        "publication.autocreate.mode": "disabled",
+        "slot.name": "wajar_ob_slot",
+        "topic.prefix": "pg-wajar-ob",
+        "table.include.list": "wajar_sync.out_wajar_ref_prog_pembelajaran,wajar_sync.out_ref_wajar_jenis_eviden,wajar_sync.out_trans_wajar_pembelajaran,wajar_sync.out_trans_wajar_pembelajaran_tanggal,wajar_sync.out_trans_wajar_pembelajaran_eviden,wajar_sync.out_trans_wajar_pembelajaran_migrasi,wajar_sync.out_map_wajar_kursus_enroll,wajar_sync.out_ref_pegawai",
+        "skipped.operations": "u,d,t",
+        "decimal.handling.mode": "double",
+        "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+        "key.converter.schemas.enable": "true",
+        "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+        "value.converter.schemas.enable": "true",
+        "NOTE skipped.operations": "The outbox is insert-only; its retention deletes are not replicated."
+    }
+}

@@ -217,6 +217,8 @@ GO
 -- trigger (replicated rows: that prevents the loop), rows whose sync key is NULL (they cannot be
 -- synced; the application's write must never fail because of the outbox), and updates that change
 -- no synced column.
+-- cdc_ts always increases per row: at least last_ts + 1. Otherwise a second change within the same
+-- millisecond would look "not newer" on the other side and be skipped.
 CREATE OR ALTER TRIGGER [dbo].[tr_Wajar_RefProgPembelajaran_wajar_ob] ON [dbo].[Wajar_RefProgPembelajaran]
 AFTER INSERT, UPDATE, DELETE
 AS
@@ -226,10 +228,10 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM inserted) AND NOT EXISTS (SELECT 1 FROM deleted) RETURN;
     DECLARE @ts BIGINT = DATEDIFF_BIG(MILLISECOND, '19700101', SYSUTCDATETIME());
     DECLARE @login NVARCHAR(128) = ORIGINAL_LOGIN();
-    DECLARE @sent TABLE (k NVARCHAR(100) NOT NULL);  -- no key: a non-unique sync key may repeat
+    DECLARE @sent TABLE (k NVARCHAR(100) NOT NULL, ts BIGINT NOT NULL);  -- no key: a non-unique sync key may repeat
     INSERT INTO [wajar_sync].[out_Wajar_RefProgPembelajaran] ([cdc_op], [cdc_ts], [cdc_login], [KdProgPembelajaran], [ProgPembelajaran], [Idp], [NonIdp], [PerluTglKegiatan], [SesuaiJP], [MaxJPHari], [MaxJPBulan], [MaxJPTahun], [StandarJPHari], [StandarJPPaket], [Content], [Contact], [Context], [KdJnsEviden], [StatusWajar], [Duplikasi], [KdSertifikat], [KdPelatihanIhc], [JenisPembelajaranLayer1], [JenisPembelajaranLayer2], [JenisPembelajaranLayer3], [JenisPembelajaranLayer4])
-    OUTPUT CAST(inserted.[KdProgPembelajaran] AS NVARCHAR(100)) INTO @sent (k)
-    SELECT x.op, @ts, @login, x.[KdProgPembelajaran], x.[ProgPembelajaran], x.[Idp], x.[NonIdp], x.[PerluTglKegiatan], x.[SesuaiJP], x.[MaxJPHari], x.[MaxJPBulan], x.[MaxJPTahun], x.[StandarJPHari], x.[StandarJPPaket], x.[Content], x.[Contact], x.[Context], x.[KdJnsEviden], x.[StatusWajar], x.[Duplikasi], x.[KdSertifikat], x.[KdPelatihanIhc], x.[JenisPembelajaranLayer1], x.[JenisPembelajaranLayer2], x.[JenisPembelajaranLayer3], x.[JenisPembelajaranLayer4]
+    OUTPUT CAST(inserted.[KdProgPembelajaran] AS NVARCHAR(100)), inserted.[cdc_ts] INTO @sent (k, ts)
+    SELECT x.op, CASE WHEN rm.[last_ts] >= @ts THEN rm.[last_ts] + 1 ELSE @ts END, @login, x.[KdProgPembelajaran], x.[ProgPembelajaran], x.[Idp], x.[NonIdp], x.[PerluTglKegiatan], x.[SesuaiJP], x.[MaxJPHari], x.[MaxJPBulan], x.[MaxJPTahun], x.[StandarJPHari], x.[StandarJPPaket], x.[Content], x.[Contact], x.[Context], x.[KdJnsEviden], x.[StatusWajar], x.[Duplikasi], x.[KdSertifikat], x.[KdPelatihanIhc], x.[JenisPembelajaranLayer1], x.[JenisPembelajaranLayer2], x.[JenisPembelajaranLayer3], x.[JenisPembelajaranLayer4]
     FROM (
         SELECT CASE WHEN d.[KdProgPembelajaran] IS NULL THEN 'I' ELSE 'U' END AS op, i.[KdProgPembelajaran], i.[ProgPembelajaran], i.[Idp], i.[NonIdp], i.[PerluTglKegiatan], i.[SesuaiJP], i.[MaxJPHari], i.[MaxJPBulan], i.[MaxJPTahun], i.[StandarJPHari], i.[StandarJPPaket], i.[Content], i.[Contact], i.[Context], i.[KdJnsEviden], i.[StatusWajar], i.[Duplikasi], i.[KdSertifikat], i.[KdPelatihanIhc], i.[JenisPembelajaranLayer1], i.[JenisPembelajaranLayer2], i.[JenisPembelajaranLayer3], i.[JenisPembelajaranLayer4]
         FROM inserted i
@@ -240,12 +242,13 @@ BEGIN
         SELECT 'D', d.[KdProgPembelajaran], NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
         FROM deleted d
         WHERE d.[KdProgPembelajaran] IS NOT NULL AND NOT EXISTS (SELECT 1 FROM inserted i WHERE i.[KdProgPembelajaran] = d.[KdProgPembelajaran])
-    ) x;
+    ) x
+    LEFT JOIN [wajar_sync].[row_meta] rm ON rm.[table_name] = N'Wajar_RefProgPembelajaran' AND rm.[sync_key] = CAST(x.[KdProgPembelajaran] AS NVARCHAR(100));
     MERGE [wajar_sync].[row_meta] WITH (HOLDLOCK) AS m
-    USING (SELECT DISTINCT k FROM @sent) AS s
+    USING (SELECT k, MAX(ts) AS ts FROM @sent GROUP BY k) AS s
        ON m.[table_name] = N'Wajar_RefProgPembelajaran' AND m.[sync_key] = s.k
-    WHEN MATCHED THEN UPDATE SET [last_ts] = @ts, [last_origin] = 'M'
-    WHEN NOT MATCHED THEN INSERT ([table_name], [sync_key], [last_ts], [last_origin]) VALUES (N'Wajar_RefProgPembelajaran', s.k, @ts, 'M');
+    WHEN MATCHED THEN UPDATE SET [last_ts] = s.ts, [last_origin] = 'M'
+    WHEN NOT MATCHED THEN INSERT ([table_name], [sync_key], [last_ts], [last_origin]) VALUES (N'Wajar_RefProgPembelajaran', s.k, s.ts, 'M');
 END;
 GO
 -- CDC on the outbox only (the business table is not captured).
@@ -374,6 +377,8 @@ GO
 -- trigger (replicated rows: that prevents the loop), rows whose sync key is NULL (they cannot be
 -- synced; the application's write must never fail because of the outbox), and updates that change
 -- no synced column.
+-- cdc_ts always increases per row: at least last_ts + 1. Otherwise a second change within the same
+-- millisecond would look "not newer" on the other side and be skipped.
 CREATE OR ALTER TRIGGER [dbo].[tr_Wajar_RefJnsEviden_wajar_ob] ON [dbo].[Wajar_RefJnsEviden]
 AFTER INSERT, UPDATE, DELETE
 AS
@@ -383,10 +388,10 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM inserted) AND NOT EXISTS (SELECT 1 FROM deleted) RETURN;
     DECLARE @ts BIGINT = DATEDIFF_BIG(MILLISECOND, '19700101', SYSUTCDATETIME());
     DECLARE @login NVARCHAR(128) = ORIGINAL_LOGIN();
-    DECLARE @sent TABLE (k NVARCHAR(100) NOT NULL);  -- no key: a non-unique sync key may repeat
+    DECLARE @sent TABLE (k NVARCHAR(100) NOT NULL, ts BIGINT NOT NULL);  -- no key: a non-unique sync key may repeat
     INSERT INTO [wajar_sync].[out_Wajar_RefJnsEviden] ([cdc_op], [cdc_ts], [cdc_login], [KdJnsEviden], [NmJnsEviden], [file], [link])
-    OUTPUT CAST(inserted.[KdJnsEviden] AS NVARCHAR(100)) INTO @sent (k)
-    SELECT x.op, @ts, @login, x.[KdJnsEviden], x.[NmJnsEviden], x.[file], x.[link]
+    OUTPUT CAST(inserted.[KdJnsEviden] AS NVARCHAR(100)), inserted.[cdc_ts] INTO @sent (k, ts)
+    SELECT x.op, CASE WHEN rm.[last_ts] >= @ts THEN rm.[last_ts] + 1 ELSE @ts END, @login, x.[KdJnsEviden], x.[NmJnsEviden], x.[file], x.[link]
     FROM (
         SELECT CASE WHEN d.[KdJnsEviden] IS NULL THEN 'I' ELSE 'U' END AS op, i.[KdJnsEviden], i.[NmJnsEviden], i.[file], i.[link]
         FROM inserted i
@@ -397,12 +402,13 @@ BEGIN
         SELECT 'D', d.[KdJnsEviden], NULL, NULL, NULL
         FROM deleted d
         WHERE d.[KdJnsEviden] IS NOT NULL AND NOT EXISTS (SELECT 1 FROM inserted i WHERE i.[KdJnsEviden] = d.[KdJnsEviden])
-    ) x;
+    ) x
+    LEFT JOIN [wajar_sync].[row_meta] rm ON rm.[table_name] = N'Wajar_RefJnsEviden' AND rm.[sync_key] = CAST(x.[KdJnsEviden] AS NVARCHAR(100));
     MERGE [wajar_sync].[row_meta] WITH (HOLDLOCK) AS m
-    USING (SELECT DISTINCT k FROM @sent) AS s
+    USING (SELECT k, MAX(ts) AS ts FROM @sent GROUP BY k) AS s
        ON m.[table_name] = N'Wajar_RefJnsEviden' AND m.[sync_key] = s.k
-    WHEN MATCHED THEN UPDATE SET [last_ts] = @ts, [last_origin] = 'M'
-    WHEN NOT MATCHED THEN INSERT ([table_name], [sync_key], [last_ts], [last_origin]) VALUES (N'Wajar_RefJnsEviden', s.k, @ts, 'M');
+    WHEN MATCHED THEN UPDATE SET [last_ts] = s.ts, [last_origin] = 'M'
+    WHEN NOT MATCHED THEN INSERT ([table_name], [sync_key], [last_ts], [last_origin]) VALUES (N'Wajar_RefJnsEviden', s.k, s.ts, 'M');
 END;
 GO
 -- CDC on the outbox only (the business table is not captured).
@@ -620,6 +626,8 @@ GO
 -- trigger (replicated rows: that prevents the loop), rows whose sync key is NULL (they cannot be
 -- synced; the application's write must never fail because of the outbox), and updates that change
 -- no synced column.
+-- cdc_ts always increases per row: at least last_ts + 1. Otherwise a second change within the same
+-- millisecond would look "not newer" on the other side and be skipped.
 CREATE OR ALTER TRIGGER [dbo].[tr_Wajar_Pembelajaran_wajar_ob] ON [dbo].[Wajar_Pembelajaran]
 AFTER INSERT, UPDATE, DELETE
 AS
@@ -629,10 +637,10 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM inserted) AND NOT EXISTS (SELECT 1 FROM deleted) RETURN;
     DECLARE @ts BIGINT = DATEDIFF_BIG(MILLISECOND, '19700101', SYSUTCDATETIME());
     DECLARE @login NVARCHAR(128) = ORIGINAL_LOGIN();
-    DECLARE @sent TABLE (k NVARCHAR(100) NOT NULL);  -- no key: a non-unique sync key may repeat
+    DECLARE @sent TABLE (k NVARCHAR(100) NOT NULL, ts BIGINT NOT NULL);  -- no key: a non-unique sync key may repeat
     INSERT INTO [wajar_sync].[out_Wajar_Pembelajaran] ([cdc_op], [cdc_ts], [cdc_login], [IDPembelajaran], [NPP], [KdProgPembelajaran], [NamaPembelajaran], [Penyelenggara], [Lokasi], [Content_JamPembelajaran], [ContentEviden], [Contact_JamPembelajaran], [ContactEviden], [Context_JamPembelajaran], [ContextEviden], [Catatan], [TglMulai], [TglAkhir], [ContentKonversi], [ContactKonversi], [ContextKonversi], [Status], [NppAtasan], [CatatanAtasan], [FlagPenyesuaian], [ContentKonversiPenyesuaian], [ContactKonversiPenyesuaian], [ContextKonversiPenyesuaian], [CatatanPenyesuaian], [UserPenyesuaian], [TglPenyesuaian], [FDate])
-    OUTPUT CAST(inserted.[IDPembelajaran] AS NVARCHAR(100)) INTO @sent (k)
-    SELECT x.op, @ts, @login, x.[IDPembelajaran], x.[NPP], x.[KdProgPembelajaran], x.[NamaPembelajaran], x.[Penyelenggara], x.[Lokasi], x.[Content_JamPembelajaran], x.[ContentEviden], x.[Contact_JamPembelajaran], x.[ContactEviden], x.[Context_JamPembelajaran], x.[ContextEviden], x.[Catatan], x.[TglMulai], x.[TglAkhir], x.[ContentKonversi], x.[ContactKonversi], x.[ContextKonversi], x.[Status], x.[NppAtasan], x.[CatatanAtasan], x.[FlagPenyesuaian], x.[ContentKonversiPenyesuaian], x.[ContactKonversiPenyesuaian], x.[ContextKonversiPenyesuaian], x.[CatatanPenyesuaian], x.[UserPenyesuaian], x.[TglPenyesuaian], x.[FDate]
+    OUTPUT CAST(inserted.[IDPembelajaran] AS NVARCHAR(100)), inserted.[cdc_ts] INTO @sent (k, ts)
+    SELECT x.op, CASE WHEN rm.[last_ts] >= @ts THEN rm.[last_ts] + 1 ELSE @ts END, @login, x.[IDPembelajaran], x.[NPP], x.[KdProgPembelajaran], x.[NamaPembelajaran], x.[Penyelenggara], x.[Lokasi], x.[Content_JamPembelajaran], x.[ContentEviden], x.[Contact_JamPembelajaran], x.[ContactEviden], x.[Context_JamPembelajaran], x.[ContextEviden], x.[Catatan], x.[TglMulai], x.[TglAkhir], x.[ContentKonversi], x.[ContactKonversi], x.[ContextKonversi], x.[Status], x.[NppAtasan], x.[CatatanAtasan], x.[FlagPenyesuaian], x.[ContentKonversiPenyesuaian], x.[ContactKonversiPenyesuaian], x.[ContextKonversiPenyesuaian], x.[CatatanPenyesuaian], x.[UserPenyesuaian], x.[TglPenyesuaian], x.[FDate]
     FROM (
         SELECT CASE WHEN d.[IDPembelajaran] IS NULL THEN 'I' ELSE 'U' END AS op, i.[IDPembelajaran], i.[NPP], i.[KdProgPembelajaran], i.[NamaPembelajaran], i.[Penyelenggara], i.[Lokasi], i.[Content_JamPembelajaran], i.[ContentEviden], i.[Contact_JamPembelajaran], i.[ContactEviden], i.[Context_JamPembelajaran], i.[ContextEviden], i.[Catatan], i.[TglMulai], i.[TglAkhir], i.[ContentKonversi], i.[ContactKonversi], i.[ContextKonversi], i.[Status], i.[NppAtasan], i.[CatatanAtasan], i.[FlagPenyesuaian], i.[ContentKonversiPenyesuaian], i.[ContactKonversiPenyesuaian], i.[ContextKonversiPenyesuaian], i.[CatatanPenyesuaian], i.[UserPenyesuaian], i.[TglPenyesuaian], i.[FDate]
         FROM inserted i
@@ -643,12 +651,13 @@ BEGIN
         SELECT 'D', d.[IDPembelajaran], NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
         FROM deleted d
         WHERE d.[IDPembelajaran] IS NOT NULL AND NOT EXISTS (SELECT 1 FROM inserted i WHERE i.[IDPembelajaran] = d.[IDPembelajaran])
-    ) x;
+    ) x
+    LEFT JOIN [wajar_sync].[row_meta] rm ON rm.[table_name] = N'Wajar_Pembelajaran' AND rm.[sync_key] = CAST(x.[IDPembelajaran] AS NVARCHAR(100));
     MERGE [wajar_sync].[row_meta] WITH (HOLDLOCK) AS m
-    USING (SELECT DISTINCT k FROM @sent) AS s
+    USING (SELECT k, MAX(ts) AS ts FROM @sent GROUP BY k) AS s
        ON m.[table_name] = N'Wajar_Pembelajaran' AND m.[sync_key] = s.k
-    WHEN MATCHED THEN UPDATE SET [last_ts] = @ts, [last_origin] = 'M'
-    WHEN NOT MATCHED THEN INSERT ([table_name], [sync_key], [last_ts], [last_origin]) VALUES (N'Wajar_Pembelajaran', s.k, @ts, 'M');
+    WHEN MATCHED THEN UPDATE SET [last_ts] = s.ts, [last_origin] = 'M'
+    WHEN NOT MATCHED THEN INSERT ([table_name], [sync_key], [last_ts], [last_origin]) VALUES (N'Wajar_Pembelajaran', s.k, s.ts, 'M');
 END;
 GO
 -- CDC on the outbox only (the business table is not captured).
@@ -791,6 +800,8 @@ GO
 -- trigger (replicated rows: that prevents the loop), rows whose sync key is NULL (they cannot be
 -- synced; the application's write must never fail because of the outbox), and updates that change
 -- no synced column.
+-- cdc_ts always increases per row: at least last_ts + 1. Otherwise a second change within the same
+-- millisecond would look "not newer" on the other side and be skipped.
 CREATE OR ALTER TRIGGER [dbo].[tr_Wajar_Pembelajaran_Tgl_wajar_ob] ON [dbo].[Wajar_Pembelajaran_Tgl]
 AFTER INSERT, UPDATE, DELETE
 AS
@@ -800,10 +811,10 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM inserted) AND NOT EXISTS (SELECT 1 FROM deleted) RETURN;
     DECLARE @ts BIGINT = DATEDIFF_BIG(MILLISECOND, '19700101', SYSUTCDATETIME());
     DECLARE @login NVARCHAR(128) = ORIGINAL_LOGIN();
-    DECLARE @sent TABLE (k NVARCHAR(100) NOT NULL);  -- no key: a non-unique sync key may repeat
+    DECLARE @sent TABLE (k NVARCHAR(100) NOT NULL, ts BIGINT NOT NULL);  -- no key: a non-unique sync key may repeat
     INSERT INTO [wajar_sync].[out_Wajar_Pembelajaran_Tgl] ([cdc_op], [cdc_ts], [cdc_login], [IDPembelajaranTgl], [IDPembelajaran], [TglPembelajaran], [JamPembelajaran])
-    OUTPUT CAST(inserted.[IDPembelajaranTgl] AS NVARCHAR(100)) INTO @sent (k)
-    SELECT x.op, @ts, @login, x.[IDPembelajaranTgl], x.[IDPembelajaran], x.[TglPembelajaran], x.[JamPembelajaran]
+    OUTPUT CAST(inserted.[IDPembelajaranTgl] AS NVARCHAR(100)), inserted.[cdc_ts] INTO @sent (k, ts)
+    SELECT x.op, CASE WHEN rm.[last_ts] >= @ts THEN rm.[last_ts] + 1 ELSE @ts END, @login, x.[IDPembelajaranTgl], x.[IDPembelajaran], x.[TglPembelajaran], x.[JamPembelajaran]
     FROM (
         SELECT CASE WHEN d.[IDPembelajaranTgl] IS NULL THEN 'I' ELSE 'U' END AS op, i.[IDPembelajaranTgl], i.[IDPembelajaran], i.[TglPembelajaran], i.[JamPembelajaran]
         FROM inserted i
@@ -814,12 +825,13 @@ BEGIN
         SELECT 'D', d.[IDPembelajaranTgl], NULL, NULL, NULL
         FROM deleted d
         WHERE d.[IDPembelajaranTgl] IS NOT NULL AND NOT EXISTS (SELECT 1 FROM inserted i WHERE i.[IDPembelajaranTgl] = d.[IDPembelajaranTgl])
-    ) x;
+    ) x
+    LEFT JOIN [wajar_sync].[row_meta] rm ON rm.[table_name] = N'Wajar_Pembelajaran_Tgl' AND rm.[sync_key] = CAST(x.[IDPembelajaranTgl] AS NVARCHAR(100));
     MERGE [wajar_sync].[row_meta] WITH (HOLDLOCK) AS m
-    USING (SELECT DISTINCT k FROM @sent) AS s
+    USING (SELECT k, MAX(ts) AS ts FROM @sent GROUP BY k) AS s
        ON m.[table_name] = N'Wajar_Pembelajaran_Tgl' AND m.[sync_key] = s.k
-    WHEN MATCHED THEN UPDATE SET [last_ts] = @ts, [last_origin] = 'M'
-    WHEN NOT MATCHED THEN INSERT ([table_name], [sync_key], [last_ts], [last_origin]) VALUES (N'Wajar_Pembelajaran_Tgl', s.k, @ts, 'M');
+    WHEN MATCHED THEN UPDATE SET [last_ts] = s.ts, [last_origin] = 'M'
+    WHEN NOT MATCHED THEN INSERT ([table_name], [sync_key], [last_ts], [last_origin]) VALUES (N'Wajar_Pembelajaran_Tgl', s.k, s.ts, 'M');
 END;
 GO
 -- CDC on the outbox only (the business table is not captured).
@@ -962,6 +974,8 @@ GO
 -- trigger (replicated rows: that prevents the loop), rows whose sync key is NULL (they cannot be
 -- synced; the application's write must never fail because of the outbox), and updates that change
 -- no synced column.
+-- cdc_ts always increases per row: at least last_ts + 1. Otherwise a second change within the same
+-- millisecond would look "not newer" on the other side and be skipped.
 CREATE OR ALTER TRIGGER [dbo].[tr_Wajar_Pembelajaran_Eviden_wajar_ob] ON [dbo].[Wajar_Pembelajaran_Eviden]
 AFTER INSERT, UPDATE, DELETE
 AS
@@ -971,10 +985,10 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM inserted) AND NOT EXISTS (SELECT 1 FROM deleted) RETURN;
     DECLARE @ts BIGINT = DATEDIFF_BIG(MILLISECOND, '19700101', SYSUTCDATETIME());
     DECLARE @login NVARCHAR(128) = ORIGINAL_LOGIN();
-    DECLARE @sent TABLE (k NVARCHAR(100) NOT NULL);  -- no key: a non-unique sync key may repeat
+    DECLARE @sent TABLE (k NVARCHAR(100) NOT NULL, ts BIGINT NOT NULL);  -- no key: a non-unique sync key may repeat
     INSERT INTO [wajar_sync].[out_Wajar_Pembelajaran_Eviden] ([cdc_op], [cdc_ts], [cdc_login], [IDPembelajaranEviden], [IDPembelajaran], [KdJnsEviden], [Eviden])
-    OUTPUT CAST(inserted.[IDPembelajaranEviden] AS NVARCHAR(100)) INTO @sent (k)
-    SELECT x.op, @ts, @login, x.[IDPembelajaranEviden], x.[IDPembelajaran], x.[KdJnsEviden], x.[Eviden]
+    OUTPUT CAST(inserted.[IDPembelajaranEviden] AS NVARCHAR(100)), inserted.[cdc_ts] INTO @sent (k, ts)
+    SELECT x.op, CASE WHEN rm.[last_ts] >= @ts THEN rm.[last_ts] + 1 ELSE @ts END, @login, x.[IDPembelajaranEviden], x.[IDPembelajaran], x.[KdJnsEviden], x.[Eviden]
     FROM (
         SELECT CASE WHEN d.[IDPembelajaranEviden] IS NULL THEN 'I' ELSE 'U' END AS op, i.[IDPembelajaranEviden], i.[IDPembelajaran], i.[KdJnsEviden], i.[Eviden]
         FROM inserted i
@@ -985,12 +999,13 @@ BEGIN
         SELECT 'D', d.[IDPembelajaranEviden], NULL, NULL, NULL
         FROM deleted d
         WHERE d.[IDPembelajaranEviden] IS NOT NULL AND NOT EXISTS (SELECT 1 FROM inserted i WHERE i.[IDPembelajaranEviden] = d.[IDPembelajaranEviden])
-    ) x;
+    ) x
+    LEFT JOIN [wajar_sync].[row_meta] rm ON rm.[table_name] = N'Wajar_Pembelajaran_Eviden' AND rm.[sync_key] = CAST(x.[IDPembelajaranEviden] AS NVARCHAR(100));
     MERGE [wajar_sync].[row_meta] WITH (HOLDLOCK) AS m
-    USING (SELECT DISTINCT k FROM @sent) AS s
+    USING (SELECT k, MAX(ts) AS ts FROM @sent GROUP BY k) AS s
        ON m.[table_name] = N'Wajar_Pembelajaran_Eviden' AND m.[sync_key] = s.k
-    WHEN MATCHED THEN UPDATE SET [last_ts] = @ts, [last_origin] = 'M'
-    WHEN NOT MATCHED THEN INSERT ([table_name], [sync_key], [last_ts], [last_origin]) VALUES (N'Wajar_Pembelajaran_Eviden', s.k, @ts, 'M');
+    WHEN MATCHED THEN UPDATE SET [last_ts] = s.ts, [last_origin] = 'M'
+    WHEN NOT MATCHED THEN INSERT ([table_name], [sync_key], [last_ts], [last_origin]) VALUES (N'Wajar_Pembelajaran_Eviden', s.k, s.ts, 'M');
 END;
 GO
 -- CDC on the outbox only (the business table is not captured).
@@ -1187,6 +1202,8 @@ GO
 -- trigger (replicated rows: that prevents the loop), rows whose sync key is NULL (they cannot be
 -- synced; the application's write must never fail because of the outbox), and updates that change
 -- no synced column.
+-- cdc_ts always increases per row: at least last_ts + 1. Otherwise a second change within the same
+-- millisecond would look "not newer" on the other side and be skipped.
 CREATE OR ALTER TRIGGER [dbo].[tr_Wajar_Pembelajaran_Migrasi_wajar_ob] ON [dbo].[Wajar_Pembelajaran_Migrasi]
 AFTER INSERT, UPDATE, DELETE
 AS
@@ -1196,10 +1213,10 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM inserted) AND NOT EXISTS (SELECT 1 FROM deleted) RETURN;
     DECLARE @ts BIGINT = DATEDIFF_BIG(MILLISECOND, '19700101', SYSUTCDATETIME());
     DECLARE @login NVARCHAR(128) = ORIGINAL_LOGIN();
-    DECLARE @sent TABLE (k NVARCHAR(100) NOT NULL);  -- no key: a non-unique sync key may repeat
+    DECLARE @sent TABLE (k NVARCHAR(100) NOT NULL, ts BIGINT NOT NULL);  -- no key: a non-unique sync key may repeat
     INSERT INTO [wajar_sync].[out_Wajar_Pembelajaran_Migrasi] ([cdc_op], [cdc_ts], [cdc_login], [IDPembelajaranMigrasi], [IDPembelajaran], [Npp], [KdProgPembelajaran], [NamaPembelajaran], [Penyelenggara], [Lokasi], [ContentJamPembelajaran], [ContentEviden], [ContactJamPembelajaran], [ContactEviden], [ContextJamPembelajaran], [ContextEviden], [Catatan], [TanggalMulai], [TanggalAkhir], [ContentKonversi], [ContactKonversi], [ContextKonversi], [StatusMigrasi], [NppAtasan], [Jabatan])
-    OUTPUT CAST(inserted.[IDPembelajaranMigrasi] AS NVARCHAR(100)) INTO @sent (k)
-    SELECT x.op, @ts, @login, x.[IDPembelajaranMigrasi], x.[IDPembelajaran], x.[Npp], x.[KdProgPembelajaran], x.[NamaPembelajaran], x.[Penyelenggara], x.[Lokasi], x.[ContentJamPembelajaran], x.[ContentEviden], x.[ContactJamPembelajaran], x.[ContactEviden], x.[ContextJamPembelajaran], x.[ContextEviden], x.[Catatan], x.[TanggalMulai], x.[TanggalAkhir], x.[ContentKonversi], x.[ContactKonversi], x.[ContextKonversi], x.[StatusMigrasi], x.[NppAtasan], x.[Jabatan]
+    OUTPUT CAST(inserted.[IDPembelajaranMigrasi] AS NVARCHAR(100)), inserted.[cdc_ts] INTO @sent (k, ts)
+    SELECT x.op, CASE WHEN rm.[last_ts] >= @ts THEN rm.[last_ts] + 1 ELSE @ts END, @login, x.[IDPembelajaranMigrasi], x.[IDPembelajaran], x.[Npp], x.[KdProgPembelajaran], x.[NamaPembelajaran], x.[Penyelenggara], x.[Lokasi], x.[ContentJamPembelajaran], x.[ContentEviden], x.[ContactJamPembelajaran], x.[ContactEviden], x.[ContextJamPembelajaran], x.[ContextEviden], x.[Catatan], x.[TanggalMulai], x.[TanggalAkhir], x.[ContentKonversi], x.[ContactKonversi], x.[ContextKonversi], x.[StatusMigrasi], x.[NppAtasan], x.[Jabatan]
     FROM (
         SELECT CASE WHEN d.[IDPembelajaranMigrasi] IS NULL THEN 'I' ELSE 'U' END AS op, i.[IDPembelajaranMigrasi], i.[IDPembelajaran], i.[Npp], i.[KdProgPembelajaran], i.[NamaPembelajaran], i.[Penyelenggara], i.[Lokasi], i.[ContentJamPembelajaran], i.[ContentEviden], i.[ContactJamPembelajaran], i.[ContactEviden], i.[ContextJamPembelajaran], i.[ContextEviden], i.[Catatan], i.[TanggalMulai], i.[TanggalAkhir], i.[ContentKonversi], i.[ContactKonversi], i.[ContextKonversi], i.[StatusMigrasi], i.[NppAtasan], i.[Jabatan]
         FROM inserted i
@@ -1210,12 +1227,13 @@ BEGIN
         SELECT 'D', d.[IDPembelajaranMigrasi], NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
         FROM deleted d
         WHERE d.[IDPembelajaranMigrasi] IS NOT NULL AND NOT EXISTS (SELECT 1 FROM inserted i WHERE i.[IDPembelajaranMigrasi] = d.[IDPembelajaranMigrasi])
-    ) x;
+    ) x
+    LEFT JOIN [wajar_sync].[row_meta] rm ON rm.[table_name] = N'Wajar_Pembelajaran_Migrasi' AND rm.[sync_key] = CAST(x.[IDPembelajaranMigrasi] AS NVARCHAR(100));
     MERGE [wajar_sync].[row_meta] WITH (HOLDLOCK) AS m
-    USING (SELECT DISTINCT k FROM @sent) AS s
+    USING (SELECT k, MAX(ts) AS ts FROM @sent GROUP BY k) AS s
        ON m.[table_name] = N'Wajar_Pembelajaran_Migrasi' AND m.[sync_key] = s.k
-    WHEN MATCHED THEN UPDATE SET [last_ts] = @ts, [last_origin] = 'M'
-    WHEN NOT MATCHED THEN INSERT ([table_name], [sync_key], [last_ts], [last_origin]) VALUES (N'Wajar_Pembelajaran_Migrasi', s.k, @ts, 'M');
+    WHEN MATCHED THEN UPDATE SET [last_ts] = s.ts, [last_origin] = 'M'
+    WHEN NOT MATCHED THEN INSERT ([table_name], [sync_key], [last_ts], [last_origin]) VALUES (N'Wajar_Pembelajaran_Migrasi', s.k, s.ts, 'M');
 END;
 GO
 -- CDC on the outbox only (the business table is not captured).
@@ -1367,6 +1385,8 @@ GO
 -- trigger (replicated rows: that prevents the loop), rows whose sync key is NULL (they cannot be
 -- synced; the application's write must never fail because of the outbox), and updates that change
 -- no synced column.
+-- cdc_ts always increases per row: at least last_ts + 1. Otherwise a second change within the same
+-- millisecond would look "not newer" on the other side and be skipped.
 CREATE OR ALTER TRIGGER [dbo].[tr_kursusenrollwajar_wajar_ob] ON [dbo].[kursusenrollwajar]
 AFTER INSERT, UPDATE, DELETE
 AS
@@ -1376,10 +1396,10 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM inserted) AND NOT EXISTS (SELECT 1 FROM deleted) RETURN;
     DECLARE @ts BIGINT = DATEDIFF_BIG(MILLISECOND, '19700101', SYSUTCDATETIME());
     DECLARE @login NVARCHAR(128) = ORIGINAL_LOGIN();
-    DECLARE @sent TABLE (k NVARCHAR(100) NOT NULL);  -- no key: a non-unique sync key may repeat
+    DECLARE @sent TABLE (k NVARCHAR(100) NOT NULL, ts BIGINT NOT NULL);  -- no key: a non-unique sync key may repeat
     INSERT INTO [wajar_sync].[out_kursusenrollwajar] ([cdc_op], [cdc_ts], [cdc_login], [id], [idkursusenroll], [idpembelajaran], [timecreated], [usercreated], [timemodified], [usermodified])
-    OUTPUT CAST(inserted.[id] AS NVARCHAR(100)) INTO @sent (k)
-    SELECT x.op, @ts, @login, x.[id], x.[idkursusenroll], x.[idpembelajaran], x.[timecreated], x.[usercreated], x.[timemodified], x.[usermodified]
+    OUTPUT CAST(inserted.[id] AS NVARCHAR(100)), inserted.[cdc_ts] INTO @sent (k, ts)
+    SELECT x.op, CASE WHEN rm.[last_ts] >= @ts THEN rm.[last_ts] + 1 ELSE @ts END, @login, x.[id], x.[idkursusenroll], x.[idpembelajaran], x.[timecreated], x.[usercreated], x.[timemodified], x.[usermodified]
     FROM (
         SELECT CASE WHEN d.[id] IS NULL THEN 'I' ELSE 'U' END AS op, i.[id], i.[idkursusenroll], i.[idpembelajaran], i.[timecreated], i.[usercreated], i.[timemodified], i.[usermodified]
         FROM inserted i
@@ -1390,12 +1410,13 @@ BEGIN
         SELECT 'D', d.[id], NULL, NULL, NULL, NULL, NULL, NULL
         FROM deleted d
         WHERE d.[id] IS NOT NULL AND NOT EXISTS (SELECT 1 FROM inserted i WHERE i.[id] = d.[id])
-    ) x;
+    ) x
+    LEFT JOIN [wajar_sync].[row_meta] rm ON rm.[table_name] = N'kursusenrollwajar' AND rm.[sync_key] = CAST(x.[id] AS NVARCHAR(100));
     MERGE [wajar_sync].[row_meta] WITH (HOLDLOCK) AS m
-    USING (SELECT DISTINCT k FROM @sent) AS s
+    USING (SELECT k, MAX(ts) AS ts FROM @sent GROUP BY k) AS s
        ON m.[table_name] = N'kursusenrollwajar' AND m.[sync_key] = s.k
-    WHEN MATCHED THEN UPDATE SET [last_ts] = @ts, [last_origin] = 'M'
-    WHEN NOT MATCHED THEN INSERT ([table_name], [sync_key], [last_ts], [last_origin]) VALUES (N'kursusenrollwajar', s.k, @ts, 'M');
+    WHEN MATCHED THEN UPDATE SET [last_ts] = s.ts, [last_origin] = 'M'
+    WHEN NOT MATCHED THEN INSERT ([table_name], [sync_key], [last_ts], [last_origin]) VALUES (N'kursusenrollwajar', s.k, s.ts, 'M');
 END;
 GO
 -- CDC on the outbox only (the business table is not captured).
@@ -1518,6 +1539,8 @@ GO
 -- trigger (replicated rows: that prevents the loop), rows whose sync key is NULL (they cannot be
 -- synced; the application's write must never fail because of the outbox), and updates that change
 -- no synced column.
+-- cdc_ts always increases per row: at least last_ts + 1. Otherwise a second change within the same
+-- millisecond would look "not newer" on the other side and be skipped.
 CREATE OR ALTER TRIGGER [dbo].[tr_users_wajar_ob] ON [dbo].[users]
 AFTER INSERT, UPDATE, DELETE
 AS
@@ -1527,10 +1550,10 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM inserted) AND NOT EXISTS (SELECT 1 FROM deleted) RETURN;
     DECLARE @ts BIGINT = DATEDIFF_BIG(MILLISECOND, '19700101', SYSUTCDATETIME());
     DECLARE @login NVARCHAR(128) = ORIGINAL_LOGIN();
-    DECLARE @sent TABLE (k NVARCHAR(100) NOT NULL);  -- no key: a non-unique sync key may repeat
+    DECLARE @sent TABLE (k NVARCHAR(100) NOT NULL, ts BIGINT NOT NULL);  -- no key: a non-unique sync key may repeat
     INSERT INTO [wajar_sync].[out_users] ([cdc_op], [cdc_ts], [cdc_login], [npp], [nama])
-    OUTPUT CAST(inserted.[npp] AS NVARCHAR(100)) INTO @sent (k)
-    SELECT x.op, @ts, @login, x.[npp], x.[nama]
+    OUTPUT CAST(inserted.[npp] AS NVARCHAR(100)), inserted.[cdc_ts] INTO @sent (k, ts)
+    SELECT x.op, CASE WHEN rm.[last_ts] >= @ts THEN rm.[last_ts] + 1 ELSE @ts END, @login, x.[npp], x.[nama]
     FROM (
         SELECT CASE WHEN d.[npp] IS NULL THEN 'I' ELSE 'U' END AS op, i.[npp], i.[nama]
         FROM inserted i
@@ -1541,12 +1564,13 @@ BEGIN
         SELECT 'D', d.[npp], NULL
         FROM deleted d
         WHERE d.[npp] IS NOT NULL AND NOT EXISTS (SELECT 1 FROM inserted i WHERE i.[npp] = d.[npp])
-    ) x;
+    ) x
+    LEFT JOIN [wajar_sync].[row_meta] rm ON rm.[table_name] = N'users' AND rm.[sync_key] = CAST(x.[npp] AS NVARCHAR(100));
     MERGE [wajar_sync].[row_meta] WITH (HOLDLOCK) AS m
-    USING (SELECT DISTINCT k FROM @sent) AS s
+    USING (SELECT k, MAX(ts) AS ts FROM @sent GROUP BY k) AS s
        ON m.[table_name] = N'users' AND m.[sync_key] = s.k
-    WHEN MATCHED THEN UPDATE SET [last_ts] = @ts, [last_origin] = 'M'
-    WHEN NOT MATCHED THEN INSERT ([table_name], [sync_key], [last_ts], [last_origin]) VALUES (N'users', s.k, @ts, 'M');
+    WHEN MATCHED THEN UPDATE SET [last_ts] = s.ts, [last_origin] = 'M'
+    WHEN NOT MATCHED THEN INSERT ([table_name], [sync_key], [last_ts], [last_origin]) VALUES (N'users', s.k, s.ts, 'M');
 END;
 GO
 -- CDC on the outbox only (the business table is not captured).

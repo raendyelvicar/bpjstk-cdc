@@ -28,6 +28,8 @@ only unless --allow-remote. Test rows have an NPP starting with 'CDCO'; they are
   O-18  foreign key: a child that arrives before its parent is an error, then applied by retry_errors
   O-19  to_pg_checks (NULL IDPembelajaran, NPP > 8) end as inbox errors; non-FK errors are not auto-retried
   O-20  a SQL Server update that changes no value sends nothing
+  O-21  several changes of one row within the same millisecond all arrive, both ways
+  O-22  a redelivered change is not applied twice: inbox row still there, and after its cleanup
 """
 import datetime as dt
 import json
@@ -535,10 +537,65 @@ def o20():
     assert t_outbox("ms", TB["pemb"], k) == n, "an update that changes nothing wrote an outbox row"
 
 
+def ts_list(side, k):
+    if side == "ms":
+        return [r[0] for r in ms(f"SELECT cdc_ts FROM wajar_sync.[out_{T['mssql']}] WHERE [{MK}] = %s ORDER BY cdc_seq", k)]
+    return [r[0] for r in pg(f"SELECT cdc_ts FROM wajar_sync.out_{T['pg']} WHERE {PK} = %s ORDER BY cdc_seq", k)]
+
+
+def o21():
+    """changes within the same millisecond"""
+    n, bad = 30, []
+    # One batch per side: insert, then n updates with nothing in between.
+    k1 = ms(f"SET NOCOUNT ON; DECLARE @k INT, @i INT = 1; INSERT INTO dbo.[{T['mssql']}] (NPP, NamaPembelajaran) VALUES (%s, 'CDCO ms sama'); "
+            f"SET @k = SCOPE_IDENTITY(); BEGIN TRAN; WHILE @i <= {n} BEGIN UPDATE dbo.[{T['mssql']}] SET Catatan = CONCAT('v', @i) "
+            f"WHERE [{MK}] = @k; SET @i += 1; END; COMMIT; SELECT @k", npp())[0][0]
+    k2 = pg_insert(npp=npp(), nama_pembelajaran="CDCO ms sama")
+    pg(f"DO $$ BEGIN FOR i IN 1..{n} LOOP UPDATE public.{T['pg']} SET catatan = 'v' || i WHERE {PK} = {k2}; END LOOP; END $$")
+    for src, dst, k in (("ms", "pg", k1), ("pg", "ms", k2)):
+        ts = ts_list(src, k)
+        if len(ts) != n + 1 or any(b <= a for a, b in zip(ts, ts[1:])):
+            bad.append(f"{src} -> {dst}: {len(ts)} outbox rows, {len(ts) - len(set(ts))} repeated cdc_ts")
+        try:
+            wait(lambda: None if len(inbox(dst, k)) == n + 1 and all(r[0] for r in inbox(dst, k)) else len(inbox(dst, k)), "inbox rows")
+        except AssertionError as e:
+            bad.append(f"{src} -> {dst}: {e}")
+        skipped = sum(r[0] != "applied" for r in inbox(dst, k))
+        if skipped or diff(k):
+            bad.append(f"{src} -> {dst}: {skipped} changes not applied; {diff(k)}")
+    assert not bad, bad
+
+
+def o22():
+    """redelivery"""
+    ob = {"ms": f"wajar_sync.[in_{T['mssql']}]", "pg": f"wajar_sync.in_{T['pg']}"}
+    run = {"ms": ms, "pg": pg}
+    k1, k2 = ms_insert(NPP=npp(), NamaPembelajaran="CDCO kirim ulang"), pg_insert(npp=npp(), nama_pembelajaran="CDCO kirim ulang")
+    for dst, k, key, note in (("pg", k1, PK, "catatan"), ("ms", k2, MK, "Catatan")):
+        wait(lambda: diff(k), "row not replicated")
+        q, tb = run[dst], ob[dst]
+        src = "ms" if dst == "pg" else "pg"
+        seq, ts = q(f"SELECT cdc_seq, cdc_ts FROM {tb} WHERE {key} = %s", k)[0]
+        biz = f"public.{T['pg']}" if dst == "pg" else f"dbo.[{T['mssql']}]"
+        # A newer local change on the receiving side: an old change applied again would undo it.
+        q(f"UPDATE {biz} SET {note} = 'lebih baru' WHERE {key} = %s", k)
+        # 1. Inbox row still there: the sink's upsert updates it, without touching cdc_result.
+        q(f"UPDATE {tb} SET cdc_ts = %s, {note} = NULL WHERE cdc_seq = %s", ts, seq)
+        # 2. Inbox row already cleaned up: the change arrives as a new inbox row.
+        q(f"DELETE FROM {tb} WHERE cdc_seq = %s", seq)
+        q(f"INSERT INTO {tb} (cdc_seq, cdc_op, cdc_ts, cdc_login, {key}) VALUES (%s, 'I', %s, 'test', %s)", seq, ts, k)
+        assert q(f"SELECT cdc_result FROM {tb} WHERE cdc_seq = %s", seq)[0][0] == "skipped", f"{dst}: redelivered change applied again"
+        wait(lambda: diff(k), f"{dst}: sides differ after a redelivery")
+        row = (pg_row if dst == "pg" else ms_row)(k)
+        assert row["catatan"] == "lebih baru", f"{dst}: newer value lost: {row['catatan']}"
+        assert outbox(dst, k) == 1 and outbox(src, k) == 1, f"{dst}: the redelivery wrote an outbox row"
+
+
 TESTS = [("O-01", o01), ("O-02", o02), ("O-03", o03), ("O-04", o04), ("O-05", o05), ("O-06", o06),
          ("O-07", o07), ("O-08", o08), ("O-09", o09), ("O-10", o10), ("O-11", o11),
          ("O-12", o12), ("O-13", o13), ("O-14", o14), ("O-15", o15),
-         ("O-16", o16), ("O-17", o17), ("O-18", o18), ("O-19", o19), ("O-20", o20)]
+         ("O-16", o16), ("O-17", o17), ("O-18", o18), ("O-19", o19), ("O-20", o20),
+         ("O-21", o21), ("O-22", o22)]
 
 
 def cleanup():

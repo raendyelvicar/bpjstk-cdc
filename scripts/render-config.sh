@@ -2,8 +2,8 @@
 # Prints a connector's config (the "config" object, ready for
 # PUT /connectors/<name>/config) with its ${env:VAR} placeholders filled in
 # from .env.$APP_ENV via scripts/env.sh.
-#   scripts/render-config.sh configs/sink/bpjsk-mssql-sink.json
-#   scripts/render-config.sh --mask configs/...   # passwords shown as ***
+#   scripts/render-config.sh wajar/outbox/configs/sink/<name>.json
+#   scripts/render-config.sh --mask <file>   # passwords shown as ***
 # CONNECT_SECRETS=worker keeps the *PASSWORD* placeholders as ${env:...} for
 # the Connect worker to resolve. "NOTE ..." / "TODO(...)" keys are dropped.
 set -euo pipefail

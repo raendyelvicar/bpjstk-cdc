@@ -4,13 +4,6 @@ Two-way sync of the eight tables in `wajar/tables.json` between SQL Server (`dia
 PostgreSQL (`smartcorpu_wajar_db`), using triggers, Debezium and Kafka. **No column of a business
 table is added, dropped or changed.** ksqlDB is not used.
 
-This is the current WAJAR flow. It replaces the one in `wajar/sql` and `wajar/configs` (`db_login`,
-`ldate` / `luser` columns, ksqlDB loop filter), which stays in the repo for reference.
-
-> **Always pass the outbox files explicitly.** With `CDC_PROFILE=wajar`, `scripts/setup-db.sh`, and
-> `scripts/register-connectors.sh` without arguments, still install the *old* flow. Never run both
-> flows on the same tables.
-
 ## How it works
 
 ```
@@ -100,52 +93,53 @@ Accounts:
 | --- | --- | --- |
 | Setup | SQL Server: sysadmin. PostgreSQL: owner of the business tables, or superuser | DBA |
 | Source, SQL Server | Read the outbox tables and the `cdc` schema, `VIEW DATABASE STATE` | DBA (`MSSQL_USER`; defaults to the admin login) |
-| Source, PostgreSQL | `debezium_replication`: replication, read the outbox tables | Setup, without a password: set it before registering the source |
+| Source, PostgreSQL | `debezium_replication`: replication, read the outbox tables | Setup, with `PG_USER_PASSWORD` when it is `PG_USER`. When the SQL file is run by hand, set the password yourself |
 | Sink, SQL Server | `SELECT, INSERT, UPDATE` on the inbox tables | Setup |
 | Sink, PostgreSQL | `SELECT, INSERT, UPDATE` on the inbox tables | DBA creates the role, the setup grants the rights |
 
 The sinks need no rights on the business tables: the inbox triggers run as their owner.
-`register-connectors.sh` refuses a sink login that is also the admin login (on PostgreSQL, also the
-source login).
+Use dedicated sink logins; the scripts warn when a sink uses the admin login.
 
 ## Install
 
 All SQL and connector files here are generated from `wajar/tables.json`. Do not edit them by hand.
 
-**Local** (creates test tables and roles first):
+**Docker stack on this machine** (creates test tables and roles first). `.env.docker` needs
+`MSSQL_PASSWORD`, `PG_PASSWORD`, `MSSQL_DB=diansipinter` and `PG_DB=smartcorpu_wajar_db`. Close any SSH tunnel on the same ports first.
 
 ```bash
-docker compose --env-file .env.local up -d --build sqlserver postgres kafka kafka-connect
-export CDC_PROFILE=wajar MSSQL_DB=diansipinter PG_DB=smartcorpu_wajar_db
+export APP_ENV=docker
+docker compose --env-file .env.docker up -d --build sqlserver postgres kafka kafka-connect
 python3 scripts/gen-outbox.py                       # only after changing tables.json or the generator
-bash scripts/setup-outbox.sh --fixtures
-bash scripts/register-connectors.sh wajar/outbox/configs/source/*.json wajar/outbox/configs/sink/*.json
+bash scripts/setup-db.sh --fixtures
+bash scripts/register-connectors.sh
 .venv/bin/python tests/test_outbox.py
 ```
 
-**Another environment:** put its settings in `.env.<name>` (see `.env.example`; not committed). If the
-old flow is installed there, remove its connectors and triggers first.
+**A server:** `local` (VPS, the default), `development` or `staging`, with settings in `.env.<name>` (see
+`.env.example`; not committed). If the old flow (`db_login` columns, ksqlDB loop filter)
+is installed there, remove its connectors and triggers first: the setup refuses while they exist.
 
 1. Run the readiness check below and fix what it reports.
 2. Create the accounts marked DBA above.
-3. Install the objects, set the password of `debezium_replication`, then register the connectors:
+3. Install the objects, then register the connectors:
 
 ```bash
-export APP_ENV=<name> CDC_PROFILE=wajar
-bash scripts/setup-outbox.sh
-bash scripts/register-connectors.sh --dry-run wajar/outbox/configs/source/*.json wajar/outbox/configs/sink/*.json
-bash scripts/register-connectors.sh wajar/outbox/configs/source/*.json wajar/outbox/configs/sink/*.json
+export APP_ENV=<name>
+bash scripts/setup-db.sh
+bash scripts/register-connectors.sh --dry-run
+bash scripts/register-connectors.sh
 ```
 
 4. Without pg_cron, schedule the two PostgreSQL jobs (see Retention and schedules).
 
-**Update:** re-run `scripts/setup-outbox.sh`. It is safe to re-run and keeps the data in the outboxes and
+**Update:** re-run `scripts/setup-db.sh`. It is safe to re-run and keeps the data in the outboxes and
 inboxes. Register the connectors again only if their configs changed. Do it at a quiet time: each
 PostgreSQL trigger is dropped and created again, and a write in between would not be recorded.
 
 ### Readiness check
 
-Read-only. Look for WRONG, MISSING, BLOCKS, RESTART and REVIEW.
+Read-only. `bash scripts/check-ready.sh db` runs both files, or run them by hand. Look for WRONG, MISSING, BLOCKS, RESTART and REVIEW.
 
 ```bash
 sqlcmd -S <host>,<port> -U <admin> -C -I -d diansipinter -i wajar/outbox/sql/mssql-00-readiness.sql -W -s "|"
@@ -215,7 +209,7 @@ names to run only those, e.g. `tests/test_outbox.py O-21`.
 
 It writes test rows and deletes them at the end, and also deletes **all** inbox rows in error. It refuses
 hosts other than localhost unless `--allow-remote` is given. An SSH tunnel to a server looks like
-localhost: check what the ports lead to first.
+localhost, and `APP_ENV=local` (the default) is such a server: set `APP_ENV=docker` for the Docker stack.
 
 ## Open decisions
 

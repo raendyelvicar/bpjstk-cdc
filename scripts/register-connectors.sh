@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Creates or updates the connectors on the Kafka Connect worker at CONNECT_URL,
 # with their configs filled in from .env.$APP_ENV (scripts/render-config.sh).
-#   scripts/register-connectors.sh                 # sources, ksqlDB filter, sinks
-#   scripts/register-connectors.sh configs/sink/*  # just these connectors
+#   scripts/register-connectors.sh                 # all: sources, then sinks
+#   scripts/register-connectors.sh wajar/outbox/configs/sink/*   # just these connectors
 #   scripts/register-connectors.sh --dry-run ...   # print the configs (passwords masked), send nothing
 # Uses PUT /connectors/<name>/config: creates a missing connector, updates an
 # existing one in place (offsets kept; a paused connector stays paused).
@@ -45,9 +45,5 @@ if [ $# -gt 0 ]; then
   exit 0
 fi
 
-# Order matters: sources create the CDC topics, ksqlDB filters them into the
-# *.to-mssql / *.to-pg topics (loop prevention), and the sinks read those.
-# CONFIG_DIR comes from CDC_PROFILE (scripts/env.sh): configs/ for the POC, wajar/configs for WAJAR.
-put "$CONFIG_DIR"/source/*.json
-$DRY_RUN || bash scripts/register-ksqldb.sh
-put "$CONFIG_DIR"/sink/*.json
+put wajar/outbox/configs/source/*.json
+put wajar/outbox/configs/sink/*.json

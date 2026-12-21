@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # Read-only readiness check, before setup-db.sh and again before registering connectors.
-# Changes nothing. Runs the 00 readiness scripts of CDC_PROFILE against both databases and
-# checks that Kafka Connect has the Debezium plugins and ksqlDB answers.
-#   CDC_PROFILE=wajar scripts/check-ready.sh            # databases + platform
-#   CDC_PROFILE=wajar scripts/check-ready.sh db         # databases only
-#   CDC_PROFILE=wajar scripts/check-ready.sh platform   # Connect + ksqlDB only
+# Changes nothing. Runs the 00 readiness scripts against both databases and checks that Kafka
+# Connect has the Debezium plugins.
+#   scripts/check-ready.sh            # databases + platform
+#   scripts/check-ready.sh db         # databases only
+#   scripts/check-ready.sh platform   # platform only
 # Look for MISSING, WRONG, BLOCKS, NOT RUNNING and RESTART in the output.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 . scripts/env.sh
 WHAT=${1:-all}
+SQL_DIR=wajar/outbox/sql
 
 if [ "$WHAT" != platform ]; then
   echo "== SQL Server $MSSQL_HOST:$MSSQL_PORT/$MSSQL_DB ($SQL_DIR/mssql-00-readiness.sql)"
@@ -36,15 +37,7 @@ if info=$(curl -sSf ${CA[@]+"${CA[@]}"} "$CONNECT_URL/" 2>&1); then
     v=$(jq -r --arg c "$c" '[.[] | select(.class == $c) | .version] | first // empty' <<<"$plugins")
     printf '  %-60s %s\n' "$c" "${v:-MISSING}"
   done
-  echo "  existing connectors: $(curl -sSf ${CA[@]+"${CA[@]}"} "$CONNECT_URL/connectors" | jq -r 'map(select(startswith("wajar") or startswith("poc"))) | join(", ") | if . == "" then "none" else . end')"
+  echo "  existing connectors: $(curl -sSf ${CA[@]+"${CA[@]}"} "$CONNECT_URL/connectors" | jq -r 'map(select(startswith("wajar"))) | join(", ") | if . == "" then "none" else . end')"
 else
   echo "MISSING: Connect REST API not reachable ($info)"
-fi
-
-echo; echo "== ksqlDB $KSQLDB_URL"
-KA=(); [ -n "$KSQLDB_USER" ] && KA=(-u "$KSQLDB_USER:$KSQLDB_PASSWORD")
-if info=$(curl -sSf ${KA[@]+"${KA[@]}"} "$KSQLDB_URL/info" 2>&1); then
-  jq -r '.KsqlServerInfo | "server \(.version), status \(.serverStatus)"' <<<"$info"
-else
-  echo "MISSING: ksqlDB REST API not reachable ($info)"
 fi

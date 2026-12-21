@@ -20,6 +20,10 @@ PostgreSQL ──(Debezium source)──► pg-bpjsk-cdc.*     ──(ksqlDB loo
   loses this check, so it writes no new change and the loop stops.
 - **Key ranges**: SQL Server IDs go from 1 to 999,999,999. PostgreSQL IDs start at 1,000,000,000.
 
+> **WAJAR tables:** the eight WAJAR tables use a different flow (outbox/inbox, no ksqlDB, no change to
+> business-table columns). See [wajar/outbox/README.md](wajar/outbox/README.md); the steps below are for
+> the POC tables only.
+
 ## Prerequisites
 
 - Docker with Docker Compose v2. Give Docker at least 6–8 GB of RAM, because this stack runs SQL Server,

@@ -84,9 +84,10 @@ Kafka Connect runs 18 connectors:
 | `wajar-ob-to-pg-<short>` (8) | `mssql-wajar-ob.*` | PostgreSQL inbox |
 | `wajar-ob-to-mssql-<short>` (8) | `pg-wajar-ob.*` | SQL Server inbox |
 
-In connector names `_` in the short name becomes `-`, e.g. `wajar-ob-to-pg-pemb-tgl`. A record that
-cannot be written to the inbox goes to `dlq.wajar-ob.to-pg.<table>` or `dlq.wajar-ob.to-mssql.<table>`;
-these are normally empty. The heartbeat also writes to
+In connector names `_` in the short name becomes `-`, e.g. `wajar-ob-to-pg-pemb-tgl`. A record
+that Kafka Connect cannot read or transform goes to `dlq.wajar-ob.to-pg.<table>` or
+`dlq.wajar-ob.to-mssql.<table>`; these are normally empty. A record that the database refuses to store in
+the inbox does not go there: it stops that sink (see Errors). The heartbeat also writes to
 `__debezium-heartbeat.pg-wajar-ob`; if the cluster does not create topics by itself, create it too.
 
 Accounts:
@@ -187,6 +188,15 @@ Foreign-key errors (SQL Server Msg 547, PostgreSQL 23503: a child before its par
 before its children) are retried every minute, up to 60 attempts. Other errors wait for a fix. A retry
 still goes through last-writer-wins and writes no outbox row. An error that dooms the whole SQL Server
 transaction is raised instead; the sink then fails that batch and retries it.
+
+If the inbox itself refuses a record (missing column or right, value longer than the inbox column), the
+sink's task goes to `FAILED` and the other tables go on. The reason is in the task's trace. Fix the cause,
+then restart the task; it continues where it stopped, without losing changes:
+
+```bash
+curl -s $CONNECT_URL/connectors/<name>/status | jq -r '.tasks[].trace'
+curl -X POST "$CONNECT_URL/connectors/<name>/restart?includeTasks=true&onlyFailed=true"
+```
 
 ## Retention and schedules
 

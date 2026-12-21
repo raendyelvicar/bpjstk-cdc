@@ -84,8 +84,8 @@ Stop with `docker compose --env-file .env.docker down`; add `-v` to delete all d
 - **SQL Server changes don't replicate.** CDC needs SQL Server Agent to be running.
 - **A connector shows `FAILED`.** Read the error with `curl $CONNECT_URL/connectors/<name>/status`, then
   restart it with `curl -X POST "$CONNECT_URL/connectors/<name>/restart?includeTasks=true"`.
-- **A change does not arrive.** Look in `wajar_sync.inbox_errors` on the receiving side, then in the
-  `dlq.wajar-ob.*` topics (see [Errors](wajar/outbox/README.md#errors)).
+- **A change does not arrive.** Look in `wajar_sync.inbox_errors` on the receiving side, then check that
+  the sink's task is not `FAILED`, then the `dlq.wajar-ob.*` topics (see [Errors](wajar/outbox/README.md#errors)).
 - **You changed a connector config.** Run `register-connectors.sh` again, or pass just that file. It
   updates the connector in place and keeps its offsets.
 

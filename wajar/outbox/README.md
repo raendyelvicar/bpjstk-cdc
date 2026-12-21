@@ -104,14 +104,15 @@ Use dedicated sink logins; the scripts warn when a sink uses the admin login.
 
 All SQL and connector files here are generated from `wajar/tables.json`. Do not edit them by hand.
 
-**Docker stack on this machine** (creates test tables and roles first). `.env.docker` needs
+**Docker stack on this machine** (`init-db.sh` creates the databases, tables and logins). `.env.docker` needs
 `MSSQL_PASSWORD`, `PG_PASSWORD`, `MSSQL_DB=diansipinter` and `PG_DB=smartcorpu_wajar_db`. Close any SSH tunnel on the same ports first.
 
 ```bash
 export APP_ENV=docker
 docker compose --env-file .env.docker up -d --build sqlserver postgres kafka kafka-connect
 python3 scripts/gen-outbox.py                       # only after changing tables.json or the generator
-bash scripts/setup-db.sh --fixtures
+bash scripts/init-db.sh
+bash scripts/setup-db.sh
 bash scripts/register-connectors.sh
 .venv/bin/python tests/test_outbox.py
 ```
@@ -119,6 +120,10 @@ bash scripts/register-connectors.sh
 **A server:** `local` (VPS, the default), `development` or `staging`, with settings in `.env.<name>` (see
 `.env.example`; not committed). If the old flow (`db_login` columns, ksqlDB loop filter)
 is installed there, remove its connectors and triggers first: the setup refuses while they exist.
+
+**Development only, once:** `APP_ENV=development bash scripts/init-db.sh --allow-remote` creates both databases,
+the eight empty business tables and the PostgreSQL logins where they are missing. The tables follow the
+mapping document, not a dump of the client's databases. The script refuses staging.
 
 1. Run the readiness check below and fix what it reports.
 2. Create the accounts marked DBA above.

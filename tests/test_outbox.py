@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """End-to-end tests of the WAJAR outbox/inbox prototype (Wajar_Pembelajaran <-> trans_wajar_pembelajaran).
 
-    CDC_PROFILE=wajar MSSQL_DB=diansipinter PG_DB=smartcorpu_wajar_db python tests/test_outbox.py
+    python tests/test_outbox.py                 # all tests, on the databases of .env.$APP_ENV
     python tests/test_outbox.py O-05            # selected tests
 
-Needs scripts/setup-outbox.sh and the wajar-ob-* connectors (wajar/outbox/configs). Local databases
+Needs scripts/setup-db.sh and the wajar-ob-* connectors (wajar/outbox/configs). Local databases
 only unless --allow-remote. Test rows have an NPP starting with 'CDCO'; they are deleted at the end.
 
   O-01  insert SQL Server -> PostgreSQL, every synced column, WIB -> UTC, ldate/luser on PostgreSQL

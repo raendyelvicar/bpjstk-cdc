@@ -4,7 +4,8 @@
     python3 scripts/gen-outbox.py              # all tables in tables.json
     python3 scripts/gen-outbox.py pemb prog    # selected tables (short names)
 
-Writes wajar/outbox/sql and wajar/outbox/configs. The flow changes no column of a business table:
+Writes wajar/outbox/sql, wajar/outbox/configs and wajar/test (test copies of the business tables, for
+simulation only). The flow changes no column of a business table:
 
   application write -> AFTER trigger on the business table -> wajar_sync.out_<table> (outbox)
   Debezium reads only the outbox tables -> Kafka -> JDBC sink -> wajar_sync.in_<table> (inbox) on the
@@ -37,7 +38,7 @@ M = json.load(open(os.path.join(ROOT, "wajar", "tables.json")))
 MS, PG = M["mssql"], M["pg"]
 MSDB, MSS, PGS = MS["db"], MS["schema"], PG["schema"]
 SYNC = "wajar_sync"                       # schema of the new tables on both sides
-RETENTION_MIN = 4320                      # = sp_cdc_change_job @retention in mssql-02-enable-cdc.sql
+RETENTION_MIN = 4320                      # = the default retention of SQL Server CDC
 MAX_ATTEMPTS = 60                         # automatic foreign-key retries: one a minute, for an hour
 PG_RANGE = M["pg_key_range_start"]
 OB = {"ms_prefix": "mssql-wajar-ob", "pg_prefix": "pg-wajar-ob", "pub": "wajar_ob_publication",
@@ -54,7 +55,7 @@ def out(path, text):
     os.makedirs(os.path.dirname(full), exist_ok=True)
     with open(full, "w") as f:
         f.write(text if text.endswith("\n") else text + "\n")
-    print("wrote wajar/outbox/" + path)
+    print("wrote " + os.path.relpath(full, ROOT))
 
 
 def ms_type(t):
@@ -1077,6 +1078,82 @@ FROM pg_roles r WHERE r.rolname = current_user;
 """
 
 
+FIXTURE_HEADER = HEADER.split("\n")[0] + "\n"
+PG_FIXTURE_COLUMNS = {  # the target's technical columns, as the PDF lists them
+    "id": "integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY",
+    "fdate": "timestamptz NOT NULL DEFAULT now()",
+    "fuser": "varchar(100) NOT NULL DEFAULT 'system'",
+    "ldate": "timestamptz NOT NULL DEFAULT now()",
+    "luser": "varchar(100) NOT NULL DEFAULT 'system'",
+    "flag_status": "smallint NOT NULL DEFAULT 1",
+}
+
+
+# =============================================================================
+# Fixtures (simulation only)
+# =============================================================================
+def fixtures():
+    ms = FIXTURE_HEADER + f"""-- SIMULATION ONLY: test copies of the eight SQL Server tables, built from the PDF mapping.
+-- Never run this on the client's server. Creates the database when missing.
+IF DB_ID(N'{MSDB}') IS NULL CREATE DATABASE [{MSDB}];
+GO
+USE [{MSDB}];
+GO
+"""
+    pg = FIXTURE_HEADER + f"""-- SIMULATION ONLY: test copies of the eight PostgreSQL tables (PDF, migrations 000001-000009).
+-- Never run this on the client's database. Create the database first: createdb {PG['db']}
+"""
+    for t in M["tables"]:
+        cols = []
+        extra = t.get("mssql_fixture_extra", [])
+        for c in t["columns"]:
+            if c[0] in t["add_mssql"]:
+                continue
+            ty = ms_type(c[2])
+            if c[0] == t["key"][0] and not extra:
+                ident = " IDENTITY(1, 1)" if t["mssql_key_identity"] else ""
+                cols.append(f"[{c[0]}] {ty}{ident} NOT NULL CONSTRAINT PK_{t['mssql']} PRIMARY KEY")
+            elif c[0] == "FDate":
+                cols.append(f"[{c[0]}] {ty} NULL CONSTRAINT DF_{t['mssql']}_FDate DEFAULT (GETDATE())")
+            else:
+                cols.append(f"[{c[0]}] {ty} NULL")
+        cols = extra[:1] + cols + extra[1:]
+        ms += f"IF OBJECT_ID(N'dbo.{t['mssql']}', N'U') IS NULL\nCREATE TABLE dbo.[{t['mssql']}] (\n    " + ",\n    ".join(cols) + "\n);\nGO\n"
+
+        pcols, seen = [], set()
+        for name in t["pg_extra"]:
+            if name == "id":
+                pcols.append("id " + PG_FIXTURE_COLUMNS["id"])
+                seen.add("id")
+        for c in t["columns"]:
+            name = c[1]
+            if name in t["add_pg"] or name in seen:
+                continue
+            seen.add(name)
+            if name in t["pg_extra"]:
+                pcols.append(f"{name} {PG_FIXTURE_COLUMNS[name]}")
+                continue
+            ty = pg_type(c)
+            if name == t["key"][1]:
+                ident = " GENERATED ALWAYS AS IDENTITY" if t["pg_key_identity"] else ""
+                if "id" in t["pg_extra"]:
+                    pcols.append(f"{name} {ty}{ident} NOT NULL UNIQUE")
+                else:
+                    pcols.append(f"{name} {ty}{ident} PRIMARY KEY")
+            elif any(ch.get("column") == c[0] and ch.get("not_null") for ch in t["to_pg_checks"]):
+                pcols.append(f"{name} {ty} NOT NULL")
+            else:
+                pcols.append(f"{name} {ty}")
+        for name in t["pg_extra"]:
+            if name not in seen:
+                pcols.append(f"{name} {PG_FIXTURE_COLUMNS[name]}")
+                seen.add(name)
+        for fk in t.get("pg_fk", []):
+            pcols.append(f"FOREIGN KEY ({fk[0]}) REFERENCES {PGS}.{fk[1]} ({fk[2]})")
+        pg += f"CREATE TABLE IF NOT EXISTS {PGS}.{t['pg']} (\n    " + ",\n    ".join(pcols) + "\n);\n"
+    return ms, pg
+
+
 def main():
     want = sys.argv[1:]
     tables = [t for t in M["tables"] if not want or t["short"] in want]
@@ -1092,6 +1169,9 @@ def main():
         for d in ("to-pg", "to-mssql"):
             s = sink(t, d)
             out(f"configs/sink/{s['name']}.json", json.dumps(s, indent=4))
+    ms_fixture, pg_fixture = fixtures()
+    out("../test/mssql-fixture.sql", ms_fixture)
+    out("../test/postgres-fixture.sql", pg_fixture)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,17 @@
 # WAJAR outbox/inbox flow
 
-Replaces the `db_login` loop filter and the control columns of the WAJAR flow with triggers and new
-tables. **No column of a business table is added, dropped or changed.** Covers the eight tables of
-`wajar/tables.json`.
+Two-way sync of the eight tables in `wajar/tables.json` between SQL Server (`diansipinter`) and
+PostgreSQL (`smartcorpu_wajar_db`), using triggers, Debezium and Kafka. **No column of a business
+table is added, dropped or changed.** ksqlDB is not used.
+
+This is the current WAJAR flow. It replaces the one in `wajar/sql` and `wajar/configs` (`db_login`,
+`ldate` / `luser` columns, ksqlDB loop filter), which stays in the repo for reference.
+
+> **Always pass the outbox files explicitly.** With `CDC_PROFILE=wajar`, `scripts/setup-db.sh`, and
+> `scripts/register-connectors.sh` without arguments, still install the *old* flow. Never run both
+> flows on the same tables.
+
+## How it works
 
 ```
 app write ─► AFTER trigger ─► wajar_sync.out_<table> ─► Debezium (outbox only) ─► Kafka
@@ -10,88 +19,203 @@ app write ─► AFTER trigger ─► wajar_sync.out_<table> ─► Debezium (ou
 business table ◄─ inbox trigger (last-writer-wins) ◄─ wajar_sync.in_<table> ◄─ JDBC sink (other side)
 ```
 
-| Problem | Old flow | Outbox/inbox |
-| --- | --- | --- |
-| Loopback | `db_login` column + ksqlDB filter | Rows applied by the inbox trigger write no outbox row (SQL Server: `TRIGGER_NESTLEVEL`; PostgreSQL: transaction-local `wajar_sync.applying`). No ksqlDB. |
-| Last-writer-wins | `ldate` / `luser` columns added on SQL Server, `INSTEAD OF` trigger | `wajar_sync.row_meta` (time in epoch ms UTC + origin per row). Equal times: PostgreSQL wins on both sides. `cdc_ts` is always at least `last_ts + 1` for a row, so several changes within one millisecond keep their order. |
-| Redelivery by Kafka Connect | — | Inbox key = `cdc_seq` of the other side's outbox: an upsert of an applied row is not applied again. After the inbox row is cleaned up, `row_meta` (never cleaned) marks it `skipped`. |
-| Deletes carry the sync key | `REPLICA IDENTITY FULL` | The trigger copies the key from the deleted row |
-| Sink writes PostgreSQL identity keys | identity `ALWAYS` → `BY DEFAULT` | `OVERRIDING SYSTEM VALUE` in the inbox trigger |
-| Rows PostgreSQL would reject (`to_pg_checks`) | ksqlDB routes them to a DLQ topic | Inbox error (see below) |
-| Child before parent (foreign keys) | Disable FKs (script 04) or the sink fails | Inbox error, retried every minute |
-| Sink rights | DML + `ALTER` on business tables | `SELECT, INSERT, UPDATE` on the inbox tables only (triggers run as owner) |
-| Dedicated sink login | Required (loop filter) | Not needed for loop prevention |
-| SQL Server apps | `SCOPE_IDENTITY()` broken by `INSTEAD OF` | `AFTER` trigger: `SCOPE_IDENTITY()` works |
+The same path runs in both directions.
 
-New objects, schema `wajar_sync` on both sides: `out_<table>`, `in_<table>`, `row_meta`,
-`inbox_errors`, `retry_errors`, `cleanup`. Schedules: SQL Server Agent jobs `wajar_sync_cleanup_<db>`
-(hourly) and `wajar_sync_retry_<db>` (every minute); on PostgreSQL pg_cron when installed, otherwise
-cron (`SELECT wajar_sync.cleanup()` hourly, `SELECT wajar_sync.retry_errors()` every minute).
-Retention: 4320 minutes (3 days), the same as the SQL Server CDC cleanup job. Still changed outside
-the columns: one `AFTER` trigger per business table, and PostgreSQL identity sequences moved to
-1,000,000,000 (sequences, not columns).
+| Concern | How it is handled |
+| --- | --- |
+| Loopback | A change applied by the inbox trigger writes no outbox row (SQL Server: `TRIGGER_NESTLEVEL`; PostgreSQL: transaction-local `wajar_sync.applying`), so it is never sent back. |
+| Conflicts | Last writer wins. `wajar_sync.row_meta` keeps the time (epoch ms, UTC) and origin of the last change per row. On equal times PostgreSQL wins, on both sides. |
+| Several changes in one millisecond | `cdc_ts` is always at least `last_ts + 1` for a row, so each change is newer than the one before and all are applied. |
+| Redelivery by Kafka Connect | The inbox key is `cdc_seq` of the other side's outbox: an upsert of a finished row does not apply it again. Once that inbox row is cleaned up, `row_meta` marks the change `skipped`. |
+| Deletes | The trigger copies the sync key from the deleted row into an outbox row with `cdc_op = 'D'`. `REPLICA IDENTITY` stays `DEFAULT`. |
+| Child before parent (foreign keys) | Inbox error, retried every minute. Foreign keys stay on. |
+| PostgreSQL identity keys | Stay `GENERATED ALWAYS`; the inbox trigger uses `OVERRIDING SYSTEM VALUE`. |
+| SQL Server applications | The triggers are `AFTER` triggers, so `SCOPE_IDENTITY()` still works. |
 
-## What a trigger does not send
+## Tables
 
-- Changes made by the inbox trigger (replicated rows).
+| Short name | SQL Server (`dbo`) | PostgreSQL (`public`) | Sync key |
+| --- | --- | --- | --- |
+| `prog` | `Wajar_RefProgPembelajaran` | `wajar_ref_prog_pembelajaran` | `KdProgPembelajaran` / `kd_prog_pembelajaran` |
+| `jns_eviden` | `Wajar_RefJnsEviden` | `ref_wajar_jenis_eviden` | `KdJnsEviden` / `kode_jenis_eviden` |
+| `pemb` | `Wajar_Pembelajaran` | `trans_wajar_pembelajaran` | `IDPembelajaran` / `id_pembelajaran` |
+| `pemb_tgl` | `Wajar_Pembelajaran_Tgl` | `trans_wajar_pembelajaran_tanggal` | `IDPembelajaranTgl` / `id_pembelajaran_tanggal` |
+| `pemb_eviden` | `Wajar_Pembelajaran_Eviden` | `trans_wajar_pembelajaran_eviden` | `IDPembelajaranEviden` / `id_pembelajaran_eviden` |
+| `pemb_migrasi` | `Wajar_Pembelajaran_Migrasi` | `trans_wajar_pembelajaran_migrasi` | `IDPembelajaranMigrasi` / `id_pembelajaran_migrasi` |
+| `kursus_enroll` | `kursusenrollwajar` | `map_wajar_kursus_enroll` | `id` / `id_legacy` |
+| `pegawai` | `users` | `ref_pegawai` | `npp` / `npp` |
+
+Not sent:
+
 - Rows whose sync key is NULL (e.g. `users` without `npp`): they cannot be synced, and an
   application's write must never fail because of the outbox.
 - Updates that change no synced column (e.g. only `users.email`, or only `flag_status`).
 - `ref_pegawai` deletes (`to_mssql_deletes: false`).
+- `TRUNCATE`, which does not run the triggers. Do not use it on the business tables.
 
-`users` rows new on PostgreSQL are not created on SQL Server (`to_mssql_inserts: false` in
-`tables.json`, pending a decision): the SQL Server inbox marks them error 50011. After enabling it,
-regenerate, re-run the setup and retry them. An update of `ref_pegawai.nama` reaches `users`; if
-`npp` matches more than one `users` row the change is an error (50010) instead of updating them all.
+`users` / `ref_pegawai` is limited: rows new on PostgreSQL are not created on SQL Server
+(`to_mssql_inserts: false`, pending a decision), and the SQL Server inbox marks them error 50011. After
+enabling it, regenerate, re-run the setup and retry them. An update of `ref_pegawai.nama` reaches
+`users`; if `npp` matches more than one `users` row, the change is an error (50010) instead of updating
+them all.
 
-## Errors
+## What the setup creates
 
-A change the business table rejects (value too long, out of range, NULL key, constraint) never stops
-the sink. Inbox columns are wider than the business columns, so the sink's insert always succeeds;
-the inbox trigger then applies the change inside a savepoint (SQL Server) or an `EXCEPTION` block
-(PostgreSQL). On failure it rolls back that change only and marks the inbox row:
+In schema `wajar_sync`, on both databases:
 
-```sql
-SELECT * FROM wajar_sync.inbox_errors;          -- table, cdc_seq, sync_key, cdc_attempts, cdc_error
--- fix the cause, or the inbox row itself, then retry:
-UPDATE wajar_sync.in_<table> SET cdc_result = NULL WHERE cdc_result = 'error';
--- or: EXEC wajar_sync.retry_errors @fk_only = 0;   /   SELECT wajar_sync.retry_errors(fk_only => false);
+| Object | Purpose |
+| --- | --- |
+| `out_<table>` (8) | Outbox: one row per local change. The only tables Debezium reads. |
+| `in_<table>` (8) | Inbox: changes from the other side, with `cdc_result`, `cdc_error` and `cdc_attempts`. |
+| `row_meta` | Last change per row. Never cleaned up. |
+| `inbox_errors` | View over the errors of all eight inboxes. |
+| `retry_errors`, `cleanup` | Run on a schedule, see below. |
+
+Outside that schema:
+
+- One `AFTER` trigger per business table: `tr_<table>_wajar_ob` on SQL Server, `zz_wajar_ob` on
+  PostgreSQL.
+- The identity sequences of `prog`, `pemb`, `pemb_tgl` and `pemb_eviden` on PostgreSQL move to
+  1,000,000,000, so new keys do not collide with SQL Server's. This changes sequences, not columns.
+- SQL Server: CDC enabled on the database and on the outbox tables only; two Agent jobs; the sink login.
+- PostgreSQL: publication `wajar_ob_publication` (outbox tables only) and role `debezium_replication`.
+  Debezium creates the slot `wajar_ob_slot` when the source first starts.
+
+Kafka Connect runs 18 connectors:
+
+| Connector | Reads | Writes |
+| --- | --- | --- |
+| `wajar-ob-mssql-source` | SQL Server outboxes | `mssql-wajar-ob.diansipinter.wajar_sync.out_<SQL Server table>` |
+| `wajar-ob-postgres-source` | PostgreSQL outboxes | `pg-wajar-ob.wajar_sync.out_<PostgreSQL table>` |
+| `wajar-ob-to-pg-<short>` (8) | `mssql-wajar-ob.*` | PostgreSQL inbox |
+| `wajar-ob-to-mssql-<short>` (8) | `pg-wajar-ob.*` | SQL Server inbox |
+
+In connector names `_` in the short name becomes `-`, e.g. `wajar-ob-to-pg-pemb-tgl`. A record that
+cannot be written to the inbox goes to `dlq.wajar-ob.to-pg.<table>` or `dlq.wajar-ob.to-mssql.<table>`;
+these are normally empty.
+
+Accounts:
+
+| Account | Rights | Created by |
+| --- | --- | --- |
+| Setup | SQL Server: sysadmin. PostgreSQL: owner of the business tables, or superuser | DBA |
+| Source, SQL Server | Read the outbox tables and the `cdc` schema, `VIEW DATABASE STATE` | DBA (`MSSQL_USER`; defaults to the admin login) |
+| Source, PostgreSQL | `debezium_replication`: replication, read the outbox tables | Setup, without a password: set it before registering the source |
+| Sink, SQL Server | `SELECT, INSERT, UPDATE` on the inbox tables | Setup |
+| Sink, PostgreSQL | `SELECT, INSERT, UPDATE` on the inbox tables | DBA creates the role, the setup grants the rights |
+
+The sinks need no rights on the business tables: the inbox triggers run as their owner.
+`register-connectors.sh` refuses a sink login that is also the admin login (on PostgreSQL, also the
+source login).
+
+## Install
+
+All SQL and connector files here are generated from `wajar/tables.json`. Do not edit them by hand.
+
+**Local** (creates test tables and roles first):
+
+```bash
+docker compose --env-file .env.local up -d --build sqlserver postgres kafka kafka-connect
+export CDC_PROFILE=wajar MSSQL_DB=diansipinter PG_DB=smartcorpu_wajar_db
+python3 scripts/gen-outbox.py                       # only after changing tables.json or the generator
+bash scripts/setup-outbox.sh --fixtures
+bash scripts/register-connectors.sh wajar/outbox/configs/source/*.json wajar/outbox/configs/sink/*.json
+.venv/bin/python tests/test_outbox.py
 ```
 
-Foreign-key errors (SQL Server Msg 547, PostgreSQL 23503: a child before its parent, or a parent
-deleted before its children) are retried automatically every minute, up to 60 attempts; other errors
-wait for a fix. A retry still goes through last-writer-wins (an older change is `skipped`) and writes
-no outbox row. Rows in error are kept by the retention cleanup. Only an error that dooms the whole
-SQL Server transaction is raised; the sink then fails that batch and retries it.
+**Another environment:** put its settings in `.env.<name>` (see `.env.example`; not committed). If the
+old flow is installed there, remove its connectors and triggers first.
 
-## Readiness check
+1. Run the readiness check below and fix what it reports.
+2. Create the accounts marked DBA above.
+3. Install the objects, set the password of `debezium_replication`, then register the connectors:
 
-Run before setup on the client's servers; read-only, generated with the rest from `tables.json`.
-Look for WRONG, MISSING, BLOCKS, RESTART and REVIEW.
+```bash
+export APP_ENV=<name> CDC_PROFILE=wajar
+bash scripts/setup-outbox.sh
+bash scripts/register-connectors.sh --dry-run wajar/outbox/configs/source/*.json wajar/outbox/configs/sink/*.json
+bash scripts/register-connectors.sh wajar/outbox/configs/source/*.json wajar/outbox/configs/sink/*.json
+```
+
+4. Without pg_cron, schedule the two PostgreSQL jobs (see Retention and schedules).
+
+**Update:** re-run `scripts/setup-outbox.sh`. It is safe to re-run and keeps the data in the outboxes and
+inboxes. Register the connectors again only if their configs changed. Do it at a quiet time: each
+PostgreSQL trigger is dropped and created again, and a write in between would not be recorded.
+
+### Readiness check
+
+Read-only. Look for WRONG, MISSING, BLOCKS, RESTART and REVIEW.
 
 ```bash
 sqlcmd -S <host>,<port> -U <admin> -C -I -d diansipinter -i wajar/outbox/sql/mssql-00-readiness.sql -W -s "|"
 psql -h <host> -p <port> -U <admin> -d smartcorpu_wajar_db -f wajar/outbox/sql/postgres-00-readiness.sql
 ```
 
-Checked: server (version, edition, `wal_level`, free slots, SQL Server Agent, time zone), mapped columns
-(an outbox column is declared from `tables.json`: a longer or other-typed business column makes
-application writes fail once the trigger is on), NOT NULL columns outside the mapping, sync keys
-(unique, identity, SQL Server's IDENTITY counter below the PostgreSQL range), existing triggers (the
-old flow's are WRONG), names the flow creates, and the setup login's rights.
+It checks:
 
-## Run locally
+- The server: version, edition, `wal_level`, free slots, SQL Server Agent, time zone.
+- The mapped columns. The most important check: outbox columns are declared from `tables.json`, so a
+  business column that is longer or has another type makes application writes fail once the trigger is on.
+- NOT NULL columns outside the mapping.
+- Sync keys: unique, identity, and SQL Server's IDENTITY counter below the PostgreSQL range.
+- Existing triggers (the old flow's are WRONG) and the names the setup creates.
+- The rights of the setup login.
 
-```bash
-docker compose --env-file .env.local up -d --build sqlserver postgres kafka kafka-connect
-export CDC_PROFILE=wajar MSSQL_DB=diansipinter PG_DB=smartcorpu_wajar_db
-python3 scripts/gen-outbox.py                       # regenerate (all tables; or e.g. pemb prog)
-bash scripts/setup-outbox.sh --fixtures             # --fixtures: local test tables and roles first
-bash scripts/register-connectors.sh wajar/outbox/configs/source/*.json wajar/outbox/configs/sink/*.json
-.venv/bin/python tests/test_outbox.py               # O-01 … O-22
+## Errors
+
+A change the business table rejects (value too long, out of range, NULL key, constraint) does not stop
+the sink. Inbox columns are wider than the business columns, so the change is stored first and applied
+second. If applying it fails, only that change is rolled back and its inbox row is marked.
+
+| `cdc_result` | Meaning |
+| --- | --- |
+| `applied` | Written to the business table |
+| `skipped` | Not newer than the row's last change |
+| `error` | Rejected; the reason is in `cdc_error` |
+| NULL | Not processed yet |
+
+```sql
+SELECT * FROM wajar_sync.inbox_errors;
+-- fix the cause, or the inbox row itself, then retry:
+UPDATE wajar_sync.in_<table> SET cdc_result = NULL WHERE cdc_result = 'error';
+-- or all tables: EXEC wajar_sync.retry_errors @fk_only = 0;   /   SELECT wajar_sync.retry_errors(fk_only => false);
 ```
 
-Do not run the old WAJAR connectors and triggers on the same tables at the same time.
+Foreign-key errors (SQL Server Msg 547, PostgreSQL 23503: a child before its parent, or a parent deleted
+before its children) are retried every minute, up to 60 attempts. Other errors wait for a fix. A retry
+still goes through last-writer-wins and writes no outbox row. An error that dooms the whole SQL Server
+transaction is raised instead; the sink then fails that batch and retries it.
+
+## Retention and schedules
+
+| Job | Every | SQL Server Agent | PostgreSQL |
+| --- | --- | --- | --- |
+| Cleanup | hour | `wajar_sync_cleanup_diansipinter` | `SELECT wajar_sync.cleanup()` |
+| Retry foreign-key errors | minute | `wajar_sync_retry_diansipinter` | `SELECT wajar_sync.retry_errors()` |
+
+On PostgreSQL the setup schedules both when pg_cron is installed. Otherwise schedule them with cron on a
+host that reaches the database.
+
+Cleanup deletes rows older than 4320 minutes (3 days, the default retention of SQL Server CDC):
+
+- Outbox rows by `cdc_ts`, whatever their `cdc_op`.
+- Inbox rows by `cdc_received`, only when `applied` or `skipped`. Errors and unprocessed rows are kept.
+
+It never touches a business table or `row_meta`, and its deletes are not replicated
+(`skipped.operations` on the sources). A row with `cdc_op = 'D'` therefore always means that a business
+row was deleted: here if it is in the outbox, on the other side if it is in the inbox. That history is
+also gone after 3 days; copy the rows elsewhere if an audit needs them.
+
+## Tests
+
+`tests/test_outbox.py` runs O-01 to O-22 end to end: both directions on every table, conflicts, loopback,
+deletes, errors and retries, retention, several changes in one millisecond, and redelivery. Pass test
+names to run only those, e.g. `tests/test_outbox.py O-21`.
+
+It writes test rows and deletes them at the end, and also deletes **all** inbox rows in error. It refuses
+hosts other than localhost unless `--allow-remote` is given. An SSH tunnel to a server looks like
+localhost: check what the ports lead to first.
 
 ## Open decisions
 
@@ -103,9 +227,14 @@ Do not run the old WAJAR connectors and triggers on the same tables at the same 
 ## Known limits
 
 - Do not reset `cdc_seq` or recreate an outbox without emptying the matching inbox on the other side: a
-  reused number looks like a redelivery and the new change is not applied.
-- Clocks: last-writer-wins compares the two servers' clocks; keep both on NTP.
+  reused number looks like a redelivery, and the new change is not applied. This includes removing
+  `wajar_sync` on one database only and installing it again.
+- Last-writer-wins compares the two servers' clocks; keep both on NTP.
 - Every application write gets one extra insert (outbox) and one upsert (`row_meta`).
-- If a business table gains a column, regenerate and re-run the setup (outbox, inbox, triggers).
-- Connector downtime longer than the retention loses changes, as with CDC today.
-- Changing `users.npp` is sent as a delete of the old `npp` and an insert of the new one.
+- If a business table gains a column to sync, or a synced column gets longer, update `tables.json`,
+  regenerate and adjust the outbox and inbox tables: the setup creates missing tables but does not add
+  or alter data columns in existing ones.
+- A source connector that is down longer than the retention loses changes.
+- Changing `users.npp` on SQL Server is sent as a delete of the old `npp` and an insert of the new one.
+  On PostgreSQL, changing a sync key is refused.
+- A scheduled job that archives (deletes) old business rows counts as real deletes and is replicated.

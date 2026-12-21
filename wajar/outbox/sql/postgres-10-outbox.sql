@@ -139,6 +139,8 @@ CREATE TRIGGER tr_in_wajar_ref_prog_pembelajaran AFTER INSERT OR UPDATE ON wajar
 -- trigger (wajar_sync.applying = on: replicated rows, which prevents the loop), rows whose sync key is
 -- NULL (they cannot be synced; the application's write must never fail because of the outbox), and
 -- updates that change no synced column (e.g. only flag_status).
+-- cdc_ts always increases per row: at least last_ts + 1. Otherwise a second change within the same
+-- millisecond would look "not newer" on the other side and be skipped.
 CREATE OR REPLACE FUNCTION wajar_sync.capture_wajar_ref_prog_pembelajaran() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 DECLARE ts bigint := (extract(epoch FROM clock_timestamp()) * 1000)::bigint; k text;
@@ -150,15 +152,15 @@ BEGIN
     END IF;
     IF ROW(OLD.kd_prog_pembelajaran, OLD.prog_pembelajaran, OLD.idp, OLD.non_idp, OLD.perlu_tgl_kegiatan, OLD.sesuai_jp, OLD.max_jp_hari, OLD.max_jp_bulan, OLD.max_jp_tahun, OLD.standar_jp_hari, OLD.standar_jp_paket, OLD.content, OLD.contact, OLD.context, OLD.kd_jns_eviden, OLD.status_wajar, OLD.duplikasi, OLD.kd_sertifikat, OLD.kd_pelatihan_ihc, OLD.jenis_pembelajaran_layer1, OLD.jenis_pembelajaran_layer2, OLD.jenis_pembelajaran_layer3, OLD.jenis_pembelajaran_layer4) IS NOT DISTINCT FROM ROW(NEW.kd_prog_pembelajaran, NEW.prog_pembelajaran, NEW.idp, NEW.non_idp, NEW.perlu_tgl_kegiatan, NEW.sesuai_jp, NEW.max_jp_hari, NEW.max_jp_bulan, NEW.max_jp_tahun, NEW.standar_jp_hari, NEW.standar_jp_paket, NEW.content, NEW.contact, NEW.context, NEW.kd_jns_eviden, NEW.status_wajar, NEW.duplikasi, NEW.kd_sertifikat, NEW.kd_pelatihan_ihc, NEW.jenis_pembelajaran_layer1, NEW.jenis_pembelajaran_layer2, NEW.jenis_pembelajaran_layer3, NEW.jenis_pembelajaran_layer4) THEN RETURN NULL; END IF;
   END IF;
-  IF (CASE WHEN TG_OP = 'DELETE' THEN OLD.kd_prog_pembelajaran ELSE NEW.kd_prog_pembelajaran END) IS NULL THEN RETURN NULL; END IF;
+  k := (CASE WHEN TG_OP = 'DELETE' THEN OLD.kd_prog_pembelajaran ELSE NEW.kd_prog_pembelajaran END)::text;
+  IF k IS NULL THEN RETURN NULL; END IF;
+  ts := GREATEST(ts, (SELECT m.last_ts + 1 FROM wajar_sync.row_meta m WHERE m.table_name = 'wajar_ref_prog_pembelajaran' AND m.sync_key = k));
   IF TG_OP = 'DELETE' THEN
     INSERT INTO wajar_sync.out_wajar_ref_prog_pembelajaran (cdc_op, cdc_ts, cdc_login, kd_prog_pembelajaran, prog_pembelajaran, idp, non_idp, perlu_tgl_kegiatan, sesuai_jp, max_jp_hari, max_jp_bulan, max_jp_tahun, standar_jp_hari, standar_jp_paket, content, contact, context, kd_jns_eviden, status_wajar, duplikasi, kd_sertifikat, kd_pelatihan_ihc, jenis_pembelajaran_layer1, jenis_pembelajaran_layer2, jenis_pembelajaran_layer3, jenis_pembelajaran_layer4)
     VALUES ('D', ts, session_user, OLD.kd_prog_pembelajaran, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
-    k := OLD.kd_prog_pembelajaran::text;
   ELSE
     INSERT INTO wajar_sync.out_wajar_ref_prog_pembelajaran (cdc_op, cdc_ts, cdc_login, kd_prog_pembelajaran, prog_pembelajaran, idp, non_idp, perlu_tgl_kegiatan, sesuai_jp, max_jp_hari, max_jp_bulan, max_jp_tahun, standar_jp_hari, standar_jp_paket, content, contact, context, kd_jns_eviden, status_wajar, duplikasi, kd_sertifikat, kd_pelatihan_ihc, jenis_pembelajaran_layer1, jenis_pembelajaran_layer2, jenis_pembelajaran_layer3, jenis_pembelajaran_layer4)
     VALUES (CASE TG_OP WHEN 'INSERT' THEN 'I' ELSE 'U' END, ts, session_user, NEW.kd_prog_pembelajaran, NEW.prog_pembelajaran, NEW.idp, NEW.non_idp, NEW.perlu_tgl_kegiatan, NEW.sesuai_jp, NEW.max_jp_hari, NEW.max_jp_bulan, NEW.max_jp_tahun, NEW.standar_jp_hari, NEW.standar_jp_paket, NEW.content, NEW.contact, NEW.context, NEW.kd_jns_eviden, NEW.status_wajar, NEW.duplikasi, NEW.kd_sertifikat, NEW.kd_pelatihan_ihc, NEW.jenis_pembelajaran_layer1, NEW.jenis_pembelajaran_layer2, NEW.jenis_pembelajaran_layer3, NEW.jenis_pembelajaran_layer4);
-    k := NEW.kd_prog_pembelajaran::text;
   END IF;
   INSERT INTO wajar_sync.row_meta AS r (table_name, sync_key, last_ts, last_origin)
   VALUES ('wajar_ref_prog_pembelajaran', k, ts, 'P')
@@ -261,6 +263,8 @@ CREATE TRIGGER tr_in_ref_wajar_jenis_eviden AFTER INSERT OR UPDATE ON wajar_sync
 -- trigger (wajar_sync.applying = on: replicated rows, which prevents the loop), rows whose sync key is
 -- NULL (they cannot be synced; the application's write must never fail because of the outbox), and
 -- updates that change no synced column (e.g. only flag_status).
+-- cdc_ts always increases per row: at least last_ts + 1. Otherwise a second change within the same
+-- millisecond would look "not newer" on the other side and be skipped.
 CREATE OR REPLACE FUNCTION wajar_sync.capture_ref_wajar_jenis_eviden() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 DECLARE ts bigint := (extract(epoch FROM clock_timestamp()) * 1000)::bigint; k text;
@@ -272,15 +276,15 @@ BEGIN
     END IF;
     IF ROW(OLD.kode_jenis_eviden, OLD.nama_jenis_eviden, OLD.file, OLD.link) IS NOT DISTINCT FROM ROW(NEW.kode_jenis_eviden, NEW.nama_jenis_eviden, NEW.file, NEW.link) THEN RETURN NULL; END IF;
   END IF;
-  IF (CASE WHEN TG_OP = 'DELETE' THEN OLD.kode_jenis_eviden ELSE NEW.kode_jenis_eviden END) IS NULL THEN RETURN NULL; END IF;
+  k := (CASE WHEN TG_OP = 'DELETE' THEN OLD.kode_jenis_eviden ELSE NEW.kode_jenis_eviden END)::text;
+  IF k IS NULL THEN RETURN NULL; END IF;
+  ts := GREATEST(ts, (SELECT m.last_ts + 1 FROM wajar_sync.row_meta m WHERE m.table_name = 'ref_wajar_jenis_eviden' AND m.sync_key = k));
   IF TG_OP = 'DELETE' THEN
     INSERT INTO wajar_sync.out_ref_wajar_jenis_eviden (cdc_op, cdc_ts, cdc_login, kode_jenis_eviden, nama_jenis_eviden, file, link)
     VALUES ('D', ts, session_user, OLD.kode_jenis_eviden, NULL, NULL, NULL);
-    k := OLD.kode_jenis_eviden::text;
   ELSE
     INSERT INTO wajar_sync.out_ref_wajar_jenis_eviden (cdc_op, cdc_ts, cdc_login, kode_jenis_eviden, nama_jenis_eviden, file, link)
     VALUES (CASE TG_OP WHEN 'INSERT' THEN 'I' ELSE 'U' END, ts, session_user, NEW.kode_jenis_eviden, NEW.nama_jenis_eviden, NEW.file, NEW.link);
-    k := NEW.kode_jenis_eviden::text;
   END IF;
   INSERT INTO wajar_sync.row_meta AS r (table_name, sync_key, last_ts, last_origin)
   VALUES ('ref_wajar_jenis_eviden', k, ts, 'P')
@@ -428,6 +432,8 @@ CREATE TRIGGER tr_in_trans_wajar_pembelajaran AFTER INSERT OR UPDATE ON wajar_sy
 -- trigger (wajar_sync.applying = on: replicated rows, which prevents the loop), rows whose sync key is
 -- NULL (they cannot be synced; the application's write must never fail because of the outbox), and
 -- updates that change no synced column (e.g. only flag_status).
+-- cdc_ts always increases per row: at least last_ts + 1. Otherwise a second change within the same
+-- millisecond would look "not newer" on the other side and be skipped.
 CREATE OR REPLACE FUNCTION wajar_sync.capture_trans_wajar_pembelajaran() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 DECLARE ts bigint := (extract(epoch FROM clock_timestamp()) * 1000)::bigint; k text;
@@ -439,15 +445,15 @@ BEGIN
     END IF;
     IF ROW(OLD.id_pembelajaran, OLD.npp, OLD.kode_prog_pembelajaran, OLD.nama_pembelajaran, OLD.penyelenggara, OLD.lokasi, OLD.content_jam_pembelajaran, OLD.content_eviden, OLD.contact_jam_pembelajaran, OLD.contact_eviden, OLD.context_jam_pembelajaran, OLD.context_eviden, OLD.catatan, OLD.tanggal_mulai, OLD.tanggal_akhir, OLD.content_konversi, OLD.contact_konversi, OLD.context_konversi, OLD.status_pembelajaran, OLD.npp_atasan, OLD.catatan_atasan, OLD.flag_penyesuaian, OLD.content_konversi_penyesuaian, OLD.contact_konversi_penyesuaian, OLD.context_konversi_penyesuaian, OLD.catatan_penyesuaian, OLD.user_penyesuaian, OLD.tanggal_penyesuaian, OLD.fdate) IS NOT DISTINCT FROM ROW(NEW.id_pembelajaran, NEW.npp, NEW.kode_prog_pembelajaran, NEW.nama_pembelajaran, NEW.penyelenggara, NEW.lokasi, NEW.content_jam_pembelajaran, NEW.content_eviden, NEW.contact_jam_pembelajaran, NEW.contact_eviden, NEW.context_jam_pembelajaran, NEW.context_eviden, NEW.catatan, NEW.tanggal_mulai, NEW.tanggal_akhir, NEW.content_konversi, NEW.contact_konversi, NEW.context_konversi, NEW.status_pembelajaran, NEW.npp_atasan, NEW.catatan_atasan, NEW.flag_penyesuaian, NEW.content_konversi_penyesuaian, NEW.contact_konversi_penyesuaian, NEW.context_konversi_penyesuaian, NEW.catatan_penyesuaian, NEW.user_penyesuaian, NEW.tanggal_penyesuaian, NEW.fdate) THEN RETURN NULL; END IF;
   END IF;
-  IF (CASE WHEN TG_OP = 'DELETE' THEN OLD.id_pembelajaran ELSE NEW.id_pembelajaran END) IS NULL THEN RETURN NULL; END IF;
+  k := (CASE WHEN TG_OP = 'DELETE' THEN OLD.id_pembelajaran ELSE NEW.id_pembelajaran END)::text;
+  IF k IS NULL THEN RETURN NULL; END IF;
+  ts := GREATEST(ts, (SELECT m.last_ts + 1 FROM wajar_sync.row_meta m WHERE m.table_name = 'trans_wajar_pembelajaran' AND m.sync_key = k));
   IF TG_OP = 'DELETE' THEN
     INSERT INTO wajar_sync.out_trans_wajar_pembelajaran (cdc_op, cdc_ts, cdc_login, id_pembelajaran, npp, kode_prog_pembelajaran, nama_pembelajaran, penyelenggara, lokasi, content_jam_pembelajaran, content_eviden, contact_jam_pembelajaran, contact_eviden, context_jam_pembelajaran, context_eviden, catatan, tanggal_mulai, tanggal_akhir, content_konversi, contact_konversi, context_konversi, status_pembelajaran, npp_atasan, catatan_atasan, flag_penyesuaian, content_konversi_penyesuaian, contact_konversi_penyesuaian, context_konversi_penyesuaian, catatan_penyesuaian, user_penyesuaian, tanggal_penyesuaian, fdate)
     VALUES ('D', ts, session_user, OLD.id_pembelajaran, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
-    k := OLD.id_pembelajaran::text;
   ELSE
     INSERT INTO wajar_sync.out_trans_wajar_pembelajaran (cdc_op, cdc_ts, cdc_login, id_pembelajaran, npp, kode_prog_pembelajaran, nama_pembelajaran, penyelenggara, lokasi, content_jam_pembelajaran, content_eviden, contact_jam_pembelajaran, contact_eviden, context_jam_pembelajaran, context_eviden, catatan, tanggal_mulai, tanggal_akhir, content_konversi, contact_konversi, context_konversi, status_pembelajaran, npp_atasan, catatan_atasan, flag_penyesuaian, content_konversi_penyesuaian, contact_konversi_penyesuaian, context_konversi_penyesuaian, catatan_penyesuaian, user_penyesuaian, tanggal_penyesuaian, fdate)
     VALUES (CASE TG_OP WHEN 'INSERT' THEN 'I' ELSE 'U' END, ts, session_user, NEW.id_pembelajaran, NEW.npp, NEW.kode_prog_pembelajaran, NEW.nama_pembelajaran, NEW.penyelenggara, NEW.lokasi, NEW.content_jam_pembelajaran, NEW.content_eviden, NEW.contact_jam_pembelajaran, NEW.contact_eviden, NEW.context_jam_pembelajaran, NEW.context_eviden, NEW.catatan, NEW.tanggal_mulai, NEW.tanggal_akhir, NEW.content_konversi, NEW.contact_konversi, NEW.context_konversi, NEW.status_pembelajaran, NEW.npp_atasan, NEW.catatan_atasan, NEW.flag_penyesuaian, NEW.content_konversi_penyesuaian, NEW.contact_konversi_penyesuaian, NEW.context_konversi_penyesuaian, NEW.catatan_penyesuaian, NEW.user_penyesuaian, NEW.tanggal_penyesuaian, NEW.fdate);
-    k := NEW.id_pembelajaran::text;
   END IF;
   INSERT INTO wajar_sync.row_meta AS r (table_name, sync_key, last_ts, last_origin)
   VALUES ('trans_wajar_pembelajaran', k, ts, 'P')
@@ -550,6 +556,8 @@ CREATE TRIGGER tr_in_trans_wajar_pembelajaran_tanggal AFTER INSERT OR UPDATE ON 
 -- trigger (wajar_sync.applying = on: replicated rows, which prevents the loop), rows whose sync key is
 -- NULL (they cannot be synced; the application's write must never fail because of the outbox), and
 -- updates that change no synced column (e.g. only flag_status).
+-- cdc_ts always increases per row: at least last_ts + 1. Otherwise a second change within the same
+-- millisecond would look "not newer" on the other side and be skipped.
 CREATE OR REPLACE FUNCTION wajar_sync.capture_trans_wajar_pembelajaran_tanggal() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 DECLARE ts bigint := (extract(epoch FROM clock_timestamp()) * 1000)::bigint; k text;
@@ -561,15 +569,15 @@ BEGIN
     END IF;
     IF ROW(OLD.id_pembelajaran_tanggal, OLD.id_pembelajaran, OLD.tanggal_pembelajaran, OLD.jam_pembelajaran) IS NOT DISTINCT FROM ROW(NEW.id_pembelajaran_tanggal, NEW.id_pembelajaran, NEW.tanggal_pembelajaran, NEW.jam_pembelajaran) THEN RETURN NULL; END IF;
   END IF;
-  IF (CASE WHEN TG_OP = 'DELETE' THEN OLD.id_pembelajaran_tanggal ELSE NEW.id_pembelajaran_tanggal END) IS NULL THEN RETURN NULL; END IF;
+  k := (CASE WHEN TG_OP = 'DELETE' THEN OLD.id_pembelajaran_tanggal ELSE NEW.id_pembelajaran_tanggal END)::text;
+  IF k IS NULL THEN RETURN NULL; END IF;
+  ts := GREATEST(ts, (SELECT m.last_ts + 1 FROM wajar_sync.row_meta m WHERE m.table_name = 'trans_wajar_pembelajaran_tanggal' AND m.sync_key = k));
   IF TG_OP = 'DELETE' THEN
     INSERT INTO wajar_sync.out_trans_wajar_pembelajaran_tanggal (cdc_op, cdc_ts, cdc_login, id_pembelajaran_tanggal, id_pembelajaran, tanggal_pembelajaran, jam_pembelajaran)
     VALUES ('D', ts, session_user, OLD.id_pembelajaran_tanggal, NULL, NULL, NULL);
-    k := OLD.id_pembelajaran_tanggal::text;
   ELSE
     INSERT INTO wajar_sync.out_trans_wajar_pembelajaran_tanggal (cdc_op, cdc_ts, cdc_login, id_pembelajaran_tanggal, id_pembelajaran, tanggal_pembelajaran, jam_pembelajaran)
     VALUES (CASE TG_OP WHEN 'INSERT' THEN 'I' ELSE 'U' END, ts, session_user, NEW.id_pembelajaran_tanggal, NEW.id_pembelajaran, NEW.tanggal_pembelajaran, NEW.jam_pembelajaran);
-    k := NEW.id_pembelajaran_tanggal::text;
   END IF;
   INSERT INTO wajar_sync.row_meta AS r (table_name, sync_key, last_ts, last_origin)
   VALUES ('trans_wajar_pembelajaran_tanggal', k, ts, 'P')
@@ -672,6 +680,8 @@ CREATE TRIGGER tr_in_trans_wajar_pembelajaran_eviden AFTER INSERT OR UPDATE ON w
 -- trigger (wajar_sync.applying = on: replicated rows, which prevents the loop), rows whose sync key is
 -- NULL (they cannot be synced; the application's write must never fail because of the outbox), and
 -- updates that change no synced column (e.g. only flag_status).
+-- cdc_ts always increases per row: at least last_ts + 1. Otherwise a second change within the same
+-- millisecond would look "not newer" on the other side and be skipped.
 CREATE OR REPLACE FUNCTION wajar_sync.capture_trans_wajar_pembelajaran_eviden() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 DECLARE ts bigint := (extract(epoch FROM clock_timestamp()) * 1000)::bigint; k text;
@@ -683,15 +693,15 @@ BEGIN
     END IF;
     IF ROW(OLD.id_pembelajaran_eviden, OLD.id_pembelajaran, OLD.kode_jenis_eviden, OLD.eviden) IS NOT DISTINCT FROM ROW(NEW.id_pembelajaran_eviden, NEW.id_pembelajaran, NEW.kode_jenis_eviden, NEW.eviden) THEN RETURN NULL; END IF;
   END IF;
-  IF (CASE WHEN TG_OP = 'DELETE' THEN OLD.id_pembelajaran_eviden ELSE NEW.id_pembelajaran_eviden END) IS NULL THEN RETURN NULL; END IF;
+  k := (CASE WHEN TG_OP = 'DELETE' THEN OLD.id_pembelajaran_eviden ELSE NEW.id_pembelajaran_eviden END)::text;
+  IF k IS NULL THEN RETURN NULL; END IF;
+  ts := GREATEST(ts, (SELECT m.last_ts + 1 FROM wajar_sync.row_meta m WHERE m.table_name = 'trans_wajar_pembelajaran_eviden' AND m.sync_key = k));
   IF TG_OP = 'DELETE' THEN
     INSERT INTO wajar_sync.out_trans_wajar_pembelajaran_eviden (cdc_op, cdc_ts, cdc_login, id_pembelajaran_eviden, id_pembelajaran, kode_jenis_eviden, eviden)
     VALUES ('D', ts, session_user, OLD.id_pembelajaran_eviden, NULL, NULL, NULL);
-    k := OLD.id_pembelajaran_eviden::text;
   ELSE
     INSERT INTO wajar_sync.out_trans_wajar_pembelajaran_eviden (cdc_op, cdc_ts, cdc_login, id_pembelajaran_eviden, id_pembelajaran, kode_jenis_eviden, eviden)
     VALUES (CASE TG_OP WHEN 'INSERT' THEN 'I' ELSE 'U' END, ts, session_user, NEW.id_pembelajaran_eviden, NEW.id_pembelajaran, NEW.kode_jenis_eviden, NEW.eviden);
-    k := NEW.id_pembelajaran_eviden::text;
   END IF;
   INSERT INTO wajar_sync.row_meta AS r (table_name, sync_key, last_ts, last_origin)
   VALUES ('trans_wajar_pembelajaran_eviden', k, ts, 'P')
@@ -830,6 +840,8 @@ CREATE TRIGGER tr_in_trans_wajar_pembelajaran_migrasi AFTER INSERT OR UPDATE ON 
 -- trigger (wajar_sync.applying = on: replicated rows, which prevents the loop), rows whose sync key is
 -- NULL (they cannot be synced; the application's write must never fail because of the outbox), and
 -- updates that change no synced column (e.g. only flag_status).
+-- cdc_ts always increases per row: at least last_ts + 1. Otherwise a second change within the same
+-- millisecond would look "not newer" on the other side and be skipped.
 CREATE OR REPLACE FUNCTION wajar_sync.capture_trans_wajar_pembelajaran_migrasi() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 DECLARE ts bigint := (extract(epoch FROM clock_timestamp()) * 1000)::bigint; k text;
@@ -841,15 +853,15 @@ BEGIN
     END IF;
     IF ROW(OLD.id_pembelajaran_migrasi, OLD.id_pembelajaran, OLD.npp, OLD.kode_prog_pembelajaran, OLD.nama_pembelajaran, OLD.penyelenggara, OLD.lokasi, OLD.content_jam_pembelajaran, OLD.content_eviden, OLD.contact_jam_pembelajaran, OLD.contact_eviden, OLD.context_jam_pembelajaran, OLD.context_eviden, OLD.catatan, OLD.tanggal_mulai, OLD.tanggal_akhir, OLD.content_konversi, OLD.contact_konversi, OLD.context_konversi, OLD.status_migrasi, OLD.npp_atasan, OLD.jabatan) IS NOT DISTINCT FROM ROW(NEW.id_pembelajaran_migrasi, NEW.id_pembelajaran, NEW.npp, NEW.kode_prog_pembelajaran, NEW.nama_pembelajaran, NEW.penyelenggara, NEW.lokasi, NEW.content_jam_pembelajaran, NEW.content_eviden, NEW.contact_jam_pembelajaran, NEW.contact_eviden, NEW.context_jam_pembelajaran, NEW.context_eviden, NEW.catatan, NEW.tanggal_mulai, NEW.tanggal_akhir, NEW.content_konversi, NEW.contact_konversi, NEW.context_konversi, NEW.status_migrasi, NEW.npp_atasan, NEW.jabatan) THEN RETURN NULL; END IF;
   END IF;
-  IF (CASE WHEN TG_OP = 'DELETE' THEN OLD.id_pembelajaran_migrasi ELSE NEW.id_pembelajaran_migrasi END) IS NULL THEN RETURN NULL; END IF;
+  k := (CASE WHEN TG_OP = 'DELETE' THEN OLD.id_pembelajaran_migrasi ELSE NEW.id_pembelajaran_migrasi END)::text;
+  IF k IS NULL THEN RETURN NULL; END IF;
+  ts := GREATEST(ts, (SELECT m.last_ts + 1 FROM wajar_sync.row_meta m WHERE m.table_name = 'trans_wajar_pembelajaran_migrasi' AND m.sync_key = k));
   IF TG_OP = 'DELETE' THEN
     INSERT INTO wajar_sync.out_trans_wajar_pembelajaran_migrasi (cdc_op, cdc_ts, cdc_login, id_pembelajaran_migrasi, id_pembelajaran, npp, kode_prog_pembelajaran, nama_pembelajaran, penyelenggara, lokasi, content_jam_pembelajaran, content_eviden, contact_jam_pembelajaran, contact_eviden, context_jam_pembelajaran, context_eviden, catatan, tanggal_mulai, tanggal_akhir, content_konversi, contact_konversi, context_konversi, status_migrasi, npp_atasan, jabatan)
     VALUES ('D', ts, session_user, OLD.id_pembelajaran_migrasi, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
-    k := OLD.id_pembelajaran_migrasi::text;
   ELSE
     INSERT INTO wajar_sync.out_trans_wajar_pembelajaran_migrasi (cdc_op, cdc_ts, cdc_login, id_pembelajaran_migrasi, id_pembelajaran, npp, kode_prog_pembelajaran, nama_pembelajaran, penyelenggara, lokasi, content_jam_pembelajaran, content_eviden, contact_jam_pembelajaran, contact_eviden, context_jam_pembelajaran, context_eviden, catatan, tanggal_mulai, tanggal_akhir, content_konversi, contact_konversi, context_konversi, status_migrasi, npp_atasan, jabatan)
     VALUES (CASE TG_OP WHEN 'INSERT' THEN 'I' ELSE 'U' END, ts, session_user, NEW.id_pembelajaran_migrasi, NEW.id_pembelajaran, NEW.npp, NEW.kode_prog_pembelajaran, NEW.nama_pembelajaran, NEW.penyelenggara, NEW.lokasi, NEW.content_jam_pembelajaran, NEW.content_eviden, NEW.contact_jam_pembelajaran, NEW.contact_eviden, NEW.context_jam_pembelajaran, NEW.context_eviden, NEW.catatan, NEW.tanggal_mulai, NEW.tanggal_akhir, NEW.content_konversi, NEW.contact_konversi, NEW.context_konversi, NEW.status_migrasi, NEW.npp_atasan, NEW.jabatan);
-    k := NEW.id_pembelajaran_migrasi::text;
   END IF;
   INSERT INTO wajar_sync.row_meta AS r (table_name, sync_key, last_ts, last_origin)
   VALUES ('trans_wajar_pembelajaran_migrasi', k, ts, 'P')
@@ -953,6 +965,8 @@ CREATE TRIGGER tr_in_map_wajar_kursus_enroll AFTER INSERT OR UPDATE ON wajar_syn
 -- trigger (wajar_sync.applying = on: replicated rows, which prevents the loop), rows whose sync key is
 -- NULL (they cannot be synced; the application's write must never fail because of the outbox), and
 -- updates that change no synced column (e.g. only flag_status).
+-- cdc_ts always increases per row: at least last_ts + 1. Otherwise a second change within the same
+-- millisecond would look "not newer" on the other side and be skipped.
 CREATE OR REPLACE FUNCTION wajar_sync.capture_map_wajar_kursus_enroll() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 DECLARE ts bigint := (extract(epoch FROM clock_timestamp()) * 1000)::bigint; k text;
@@ -964,15 +978,15 @@ BEGIN
     END IF;
     IF ROW(OLD.id_legacy, OLD.id_kursus_enroll, OLD.id_pembelajaran, OLD.fdate, OLD.fuser, OLD.ldate, OLD.luser) IS NOT DISTINCT FROM ROW(NEW.id_legacy, NEW.id_kursus_enroll, NEW.id_pembelajaran, NEW.fdate, NEW.fuser, NEW.ldate, NEW.luser) THEN RETURN NULL; END IF;
   END IF;
-  IF (CASE WHEN TG_OP = 'DELETE' THEN OLD.id_legacy ELSE NEW.id_legacy END) IS NULL THEN RETURN NULL; END IF;
+  k := (CASE WHEN TG_OP = 'DELETE' THEN OLD.id_legacy ELSE NEW.id_legacy END)::text;
+  IF k IS NULL THEN RETURN NULL; END IF;
+  ts := GREATEST(ts, (SELECT m.last_ts + 1 FROM wajar_sync.row_meta m WHERE m.table_name = 'map_wajar_kursus_enroll' AND m.sync_key = k));
   IF TG_OP = 'DELETE' THEN
     INSERT INTO wajar_sync.out_map_wajar_kursus_enroll (cdc_op, cdc_ts, cdc_login, id_legacy, id_kursus_enroll, id_pembelajaran, fdate, fuser, ldate, luser)
     VALUES ('D', ts, session_user, OLD.id_legacy, NULL, NULL, NULL, NULL, NULL, NULL);
-    k := OLD.id_legacy::text;
   ELSE
     INSERT INTO wajar_sync.out_map_wajar_kursus_enroll (cdc_op, cdc_ts, cdc_login, id_legacy, id_kursus_enroll, id_pembelajaran, fdate, fuser, ldate, luser)
     VALUES (CASE TG_OP WHEN 'INSERT' THEN 'I' ELSE 'U' END, ts, session_user, NEW.id_legacy, NEW.id_kursus_enroll, NEW.id_pembelajaran, NEW.fdate, NEW.fuser, NEW.ldate, NEW.luser);
-    k := NEW.id_legacy::text;
   END IF;
   INSERT INTO wajar_sync.row_meta AS r (table_name, sync_key, last_ts, last_origin)
   VALUES ('map_wajar_kursus_enroll', k, ts, 'P')
@@ -1066,6 +1080,8 @@ CREATE TRIGGER tr_in_ref_pegawai AFTER INSERT OR UPDATE ON wajar_sync.in_ref_peg
 -- trigger (wajar_sync.applying = on: replicated rows, which prevents the loop), rows whose sync key is
 -- NULL (they cannot be synced; the application's write must never fail because of the outbox), and
 -- updates that change no synced column (e.g. only flag_status).
+-- cdc_ts always increases per row: at least last_ts + 1. Otherwise a second change within the same
+-- millisecond would look "not newer" on the other side and be skipped.
 CREATE OR REPLACE FUNCTION wajar_sync.capture_ref_pegawai() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 DECLARE ts bigint := (extract(epoch FROM clock_timestamp()) * 1000)::bigint; k text;
@@ -1077,13 +1093,14 @@ BEGIN
     END IF;
     IF ROW(OLD.npp, OLD.nama) IS NOT DISTINCT FROM ROW(NEW.npp, NEW.nama) THEN RETURN NULL; END IF;
   END IF;
-  IF (CASE WHEN TG_OP = 'DELETE' THEN OLD.npp ELSE NEW.npp END) IS NULL THEN RETURN NULL; END IF;
+  k := (CASE WHEN TG_OP = 'DELETE' THEN OLD.npp ELSE NEW.npp END)::text;
+  IF k IS NULL THEN RETURN NULL; END IF;
+  ts := GREATEST(ts, (SELECT m.last_ts + 1 FROM wajar_sync.row_meta m WHERE m.table_name = 'ref_pegawai' AND m.sync_key = k));
   IF TG_OP = 'DELETE' THEN
     RETURN NULL;  -- to_mssql_deletes = false: deletes here are not copied to SQL Server
   ELSE
     INSERT INTO wajar_sync.out_ref_pegawai (cdc_op, cdc_ts, cdc_login, npp, nama)
     VALUES (CASE TG_OP WHEN 'INSERT' THEN 'I' ELSE 'U' END, ts, session_user, NEW.npp, NEW.nama);
-    k := NEW.npp::text;
   END IF;
   INSERT INTO wajar_sync.row_meta AS r (table_name, sync_key, last_ts, last_origin)
   VALUES ('ref_pegawai', k, ts, 'P')

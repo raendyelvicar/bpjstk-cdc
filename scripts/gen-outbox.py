@@ -364,6 +364,8 @@ GO
 -- trigger (replicated rows: that prevents the loop), rows whose sync key is NULL (they cannot be
 -- synced; the application's write must never fail because of the outbox), and updates that change
 -- no synced column.
+-- cdc_ts always increases per row: at least last_ts + 1. Otherwise a second change within the same
+-- millisecond would look "not newer" on the other side and be skipped.
 CREATE OR ALTER TRIGGER [{MSS}].[tr_{tb}_wajar_ob] ON {ft}
 AFTER INSERT, UPDATE, DELETE
 AS
@@ -373,10 +375,10 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM inserted) AND NOT EXISTS (SELECT 1 FROM deleted) RETURN;
     DECLARE @ts BIGINT = DATEDIFF_BIG(MILLISECOND, '19700101', SYSUTCDATETIME());
     DECLARE @login NVARCHAR(128) = ORIGINAL_LOGIN();
-    DECLARE @sent TABLE (k NVARCHAR(100) NOT NULL);  -- no key: a non-unique sync key may repeat
+    DECLARE @sent TABLE (k NVARCHAR(100) NOT NULL, ts BIGINT NOT NULL);  -- no key: a non-unique sync key may repeat
     INSERT INTO [{SYNC}].[out_{tb}] ([cdc_op], [cdc_ts], [cdc_login], {col_list})
-    OUTPUT CAST(inserted.{q(key)} AS NVARCHAR(100)) INTO @sent (k)
-    SELECT x.op, @ts, @login, {", ".join("x." + q(n) for n in name)}
+    OUTPUT CAST(inserted.{q(key)} AS NVARCHAR(100)), inserted.[cdc_ts] INTO @sent (k, ts)
+    SELECT x.op, CASE WHEN rm.[last_ts] >= @ts THEN rm.[last_ts] + 1 ELSE @ts END, @login, {", ".join("x." + q(n) for n in name)}
     FROM (
         SELECT CASE WHEN d.{q(key)} IS NULL THEN 'I' ELSE 'U' END AS op, {i_list}
         FROM inserted i
@@ -387,12 +389,13 @@ BEGIN
         SELECT 'D', {d_list}
         FROM deleted d
         WHERE d.{q(key)} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM inserted i WHERE i.{q(key)} = d.{q(key)})
-    ) x;
+    ) x
+    LEFT JOIN [{SYNC}].[row_meta] rm ON rm.[table_name] = N'{tb}' AND rm.[sync_key] = CAST(x.{q(key)} AS NVARCHAR(100));
     MERGE [{SYNC}].[row_meta] WITH (HOLDLOCK) AS m
-    USING (SELECT DISTINCT k FROM @sent) AS s
+    USING (SELECT k, MAX(ts) AS ts FROM @sent GROUP BY k) AS s
        ON m.[table_name] = N'{tb}' AND m.[sync_key] = s.k
-    WHEN MATCHED THEN UPDATE SET [last_ts] = @ts, [last_origin] = 'M'
-    WHEN NOT MATCHED THEN INSERT ([table_name], [sync_key], [last_ts], [last_origin]) VALUES (N'{tb}', s.k, @ts, 'M');
+    WHEN MATCHED THEN UPDATE SET [last_ts] = s.ts, [last_origin] = 'M'
+    WHEN NOT MATCHED THEN INSERT ([table_name], [sync_key], [last_ts], [last_origin]) VALUES (N'{tb}', s.k, s.ts, 'M');
 END;
 GO
 -- CDC on the outbox only (the business table is not captured).
@@ -528,7 +531,6 @@ def pg_table(t):
         delete = f"""  IF TG_OP = 'DELETE' THEN
     INSERT INTO {SYNC}.out_{tb} (cdc_op, cdc_ts, cdc_login, {col_list})
     VALUES ('D', ts, session_user, {d_vals});
-    k := OLD.{key}::text;
   ELSE"""
     else:
         delete = f"""  IF TG_OP = 'DELETE' THEN
@@ -624,6 +626,8 @@ CREATE TRIGGER tr_in_{tb} AFTER INSERT OR UPDATE ON {SYNC}.in_{tb}
 -- trigger ({SYNC}.applying = on: replicated rows, which prevents the loop), rows whose sync key is
 -- NULL (they cannot be synced; the application's write must never fail because of the outbox), and
 -- updates that change no synced column (e.g. only flag_status).
+-- cdc_ts always increases per row: at least last_ts + 1. Otherwise a second change within the same
+-- millisecond would look "not newer" on the other side and be skipped.
 CREATE OR REPLACE FUNCTION {SYNC}.capture_{tb}() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, {PGS} AS $$
 DECLARE ts bigint := (extract(epoch FROM clock_timestamp()) * 1000)::bigint; k text;
@@ -635,11 +639,12 @@ BEGIN
     END IF;
     IF ROW({old_row}) IS NOT DISTINCT FROM ROW({new_row}) THEN RETURN NULL; END IF;
   END IF;
-  IF (CASE WHEN TG_OP = 'DELETE' THEN OLD.{key} ELSE NEW.{key} END) IS NULL THEN RETURN NULL; END IF;
+  k := (CASE WHEN TG_OP = 'DELETE' THEN OLD.{key} ELSE NEW.{key} END)::text;
+  IF k IS NULL THEN RETURN NULL; END IF;
+  ts := GREATEST(ts, (SELECT m.last_ts + 1 FROM {SYNC}.row_meta m WHERE m.table_name = '{tb}' AND m.sync_key = k));
 {delete}
     INSERT INTO {SYNC}.out_{tb} (cdc_op, cdc_ts, cdc_login, {col_list})
     VALUES (CASE TG_OP WHEN 'INSERT' THEN 'I' ELSE 'U' END, ts, session_user, {new_row});
-    k := NEW.{key}::text;
   END IF;
   INSERT INTO {SYNC}.row_meta AS r (table_name, sync_key, last_ts, last_origin)
   VALUES ('{tb}', k, ts, 'P')

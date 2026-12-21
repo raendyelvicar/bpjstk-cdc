@@ -13,7 +13,8 @@ business table ◄─ inbox trigger (last-writer-wins) ◄─ wajar_sync.in_<tab
 | Problem | Old flow | Outbox/inbox |
 | --- | --- | --- |
 | Loopback | `db_login` column + ksqlDB filter | Rows applied by the inbox trigger write no outbox row (SQL Server: `TRIGGER_NESTLEVEL`; PostgreSQL: transaction-local `wajar_sync.applying`). No ksqlDB. |
-| Last-writer-wins | `ldate` / `luser` columns added on SQL Server, `INSTEAD OF` trigger | `wajar_sync.row_meta` (time in epoch ms UTC + origin per row). Equal times: PostgreSQL wins on both sides. |
+| Last-writer-wins | `ldate` / `luser` columns added on SQL Server, `INSTEAD OF` trigger | `wajar_sync.row_meta` (time in epoch ms UTC + origin per row). Equal times: PostgreSQL wins on both sides. `cdc_ts` is always at least `last_ts + 1` for a row, so several changes within one millisecond keep their order. |
+| Redelivery by Kafka Connect | — | Inbox key = `cdc_seq` of the other side's outbox: an upsert of an applied row is not applied again. After the inbox row is cleaned up, `row_meta` (never cleaned) marks it `skipped`. |
 | Deletes carry the sync key | `REPLICA IDENTITY FULL` | The trigger copies the key from the deleted row |
 | Sink writes PostgreSQL identity keys | identity `ALWAYS` → `BY DEFAULT` | `OVERRIDING SYSTEM VALUE` in the inbox trigger |
 | Rows PostgreSQL would reject (`to_pg_checks`) | ksqlDB routes them to a DLQ topic | Inbox error (see below) |
@@ -87,7 +88,7 @@ export CDC_PROFILE=wajar MSSQL_DB=diansipinter PG_DB=smartcorpu_wajar_db
 python3 scripts/gen-outbox.py                       # regenerate (all tables; or e.g. pemb prog)
 bash scripts/setup-outbox.sh --fixtures             # --fixtures: local test tables and roles first
 bash scripts/register-connectors.sh wajar/outbox/configs/source/*.json wajar/outbox/configs/sink/*.json
-.venv/bin/python tests/test_outbox.py               # O-01 … O-20
+.venv/bin/python tests/test_outbox.py               # O-01 … O-22
 ```
 
 Do not run the old WAJAR connectors and triggers on the same tables at the same time.
@@ -101,6 +102,8 @@ Do not run the old WAJAR connectors and triggers on the same tables at the same 
 
 ## Known limits
 
+- Do not reset `cdc_seq` or recreate an outbox without emptying the matching inbox on the other side: a
+  reused number looks like a redelivery and the new change is not applied.
 - Clocks: last-writer-wins compares the two servers' clocks; keep both on NTP.
 - Every application write gets one extra insert (outbox) and one upsert (`row_meta`).
 - If a business table gains a column, regenerate and re-run the setup (outbox, inbox, triggers).

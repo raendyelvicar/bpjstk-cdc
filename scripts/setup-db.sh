@@ -3,9 +3,12 @@
 # Refuses while the triggers of the old db_login flow exist.
 #   bash scripts/setup-db.sh              # databases from .env.$APP_ENV
 # The business tables must exist; on development and Docker, scripts/init-db.sh creates them.
-# Then: bash scripts/register-connectors.sh
+# Then: bash scripts/register-connectors.sh. After a change to wajar/tables.json, use scripts/migrate.sh.
+# Safe to run again: it only adds or widens wajar_sync columns, and adds a CDC capture instance when an
+# outbox changed. WAJAR_OUT: read the scripts from that folder instead of wajar/outbox (gen-outbox.py's).
 set -e
 cd "$(dirname "$0")/.."
+OB_DIR=${WAJAR_OUT:-wajar/outbox}
 . scripts/env.sh
 check_sink_logins
 
@@ -35,9 +38,9 @@ SQL
 )
 
 echo "== SQL Server ($MSSQL_HOST:$MSSQL_PORT/$MSSQL_DB)"
-run_mssql wajar/outbox/sql/mssql-10-outbox.sql -v SINK_USER="$MSSQL_SINK_USER" SINK_PW="$MSSQL_SINK_PASSWORD"
+run_mssql "$OB_DIR/sql/mssql-10-outbox.sql" -v SINK_USER="$MSSQL_SINK_USER" SINK_PW="$MSSQL_SINK_PASSWORD"
 echo "== PostgreSQL ($PG_HOST:$PG_PORT/$PG_DB)"
-run_pg wajar/outbox/sql/postgres-10-outbox.sql "-vsink_user=$PG_SINK_USER"
+run_pg "$OB_DIR/sql/postgres-10-outbox.sql" "-vsink_user=$PG_SINK_USER"
 # The source role gets PG_USER_PASSWORD when it is the source login.
 if [ "$PG_USER" = debezium_replication ]; then
   run_pg <(echo "ALTER ROLE debezium_replication PASSWORD :'pw';") "-vpw=$PG_USER_PASSWORD"

@@ -13,6 +13,23 @@ CREATE TABLE IF NOT EXISTS wajar_sync.row_meta (
     last_origin char(1) NOT NULL,
     PRIMARY KEY (table_name, sync_key)
 );
+-- Migration: brings an outbox / inbox column to the type tables.json gives it. Adds it when missing,
+-- changes its type when format_type() differs; never drops a column (a column left out of the mapping
+-- stays, NULL). The publication sends new columns by itself.
+CREATE OR REPLACE FUNCTION wajar_sync.fit_column(tbl text, col text, decl text, canon text) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE cur text;
+BEGIN
+  SELECT format_type(a.atttypid, a.atttypmod) INTO cur FROM pg_attribute a
+  WHERE a.attrelid = format('wajar_sync.%I', tbl)::regclass AND a.attname = col AND a.attnum > 0 AND NOT a.attisdropped;
+  IF NOT FOUND THEN
+    EXECUTE format('ALTER TABLE wajar_sync.%I ADD COLUMN %I %s', tbl, col, decl);
+    RAISE NOTICE 'migrate: wajar_sync.%: added % %', tbl, col, decl;
+  ELSIF cur <> canon THEN
+    EXECUTE format('ALTER TABLE wajar_sync.%I ALTER COLUMN %I TYPE %s', tbl, col, decl);
+    RAISE NOTICE 'migrate: wajar_sync.%: % % -> %', tbl, col, cur, decl;
+  END IF;
+END $$;
 
 -- ============================================================ wajar_ref_prog_pembelajaran
 -- Outbox: one row per local change. Debezium reads only this table (inserts only).
@@ -83,6 +100,55 @@ CREATE TABLE IF NOT EXISTS wajar_sync.in_wajar_ref_prog_pembelajaran (
 );
 ALTER TABLE wajar_sync.in_wajar_ref_prog_pembelajaran ADD COLUMN IF NOT EXISTS cdc_error text;
 ALTER TABLE wajar_sync.in_wajar_ref_prog_pembelajaran ADD COLUMN IF NOT EXISTS cdc_attempts integer NOT NULL DEFAULT 0;
+-- Migration: tables made by an older mapping get the columns and types of this one.
+DO $$
+BEGIN
+  PERFORM wajar_sync.fit_column('out_wajar_ref_prog_pembelajaran', 'prog_pembelajaran', 'varchar(200)', 'character varying(200)');
+  PERFORM wajar_sync.fit_column('out_wajar_ref_prog_pembelajaran', 'idp', 'boolean', 'boolean');
+  PERFORM wajar_sync.fit_column('out_wajar_ref_prog_pembelajaran', 'non_idp', 'boolean', 'boolean');
+  PERFORM wajar_sync.fit_column('out_wajar_ref_prog_pembelajaran', 'perlu_tgl_kegiatan', 'boolean', 'boolean');
+  PERFORM wajar_sync.fit_column('out_wajar_ref_prog_pembelajaran', 'sesuai_jp', 'boolean', 'boolean');
+  PERFORM wajar_sync.fit_column('out_wajar_ref_prog_pembelajaran', 'max_jp_hari', 'integer', 'integer');
+  PERFORM wajar_sync.fit_column('out_wajar_ref_prog_pembelajaran', 'max_jp_bulan', 'integer', 'integer');
+  PERFORM wajar_sync.fit_column('out_wajar_ref_prog_pembelajaran', 'max_jp_tahun', 'integer', 'integer');
+  PERFORM wajar_sync.fit_column('out_wajar_ref_prog_pembelajaran', 'standar_jp_hari', 'integer', 'integer');
+  PERFORM wajar_sync.fit_column('out_wajar_ref_prog_pembelajaran', 'standar_jp_paket', 'integer', 'integer');
+  PERFORM wajar_sync.fit_column('out_wajar_ref_prog_pembelajaran', 'content', 'smallint', 'smallint');
+  PERFORM wajar_sync.fit_column('out_wajar_ref_prog_pembelajaran', 'contact', 'smallint', 'smallint');
+  PERFORM wajar_sync.fit_column('out_wajar_ref_prog_pembelajaran', 'context', 'smallint', 'smallint');
+  PERFORM wajar_sync.fit_column('out_wajar_ref_prog_pembelajaran', 'kd_jns_eviden', 'varchar(20)', 'character varying(20)');
+  PERFORM wajar_sync.fit_column('out_wajar_ref_prog_pembelajaran', 'status_wajar', 'boolean', 'boolean');
+  PERFORM wajar_sync.fit_column('out_wajar_ref_prog_pembelajaran', 'duplikasi', 'integer', 'integer');
+  PERFORM wajar_sync.fit_column('out_wajar_ref_prog_pembelajaran', 'kd_sertifikat', 'varchar(255)', 'character varying(255)');
+  PERFORM wajar_sync.fit_column('out_wajar_ref_prog_pembelajaran', 'kd_pelatihan_ihc', 'integer', 'integer');
+  PERFORM wajar_sync.fit_column('out_wajar_ref_prog_pembelajaran', 'jenis_pembelajaran_layer1', 'varchar(255)', 'character varying(255)');
+  PERFORM wajar_sync.fit_column('out_wajar_ref_prog_pembelajaran', 'jenis_pembelajaran_layer2', 'varchar(255)', 'character varying(255)');
+  PERFORM wajar_sync.fit_column('out_wajar_ref_prog_pembelajaran', 'jenis_pembelajaran_layer3', 'varchar(255)', 'character varying(255)');
+  PERFORM wajar_sync.fit_column('out_wajar_ref_prog_pembelajaran', 'jenis_pembelajaran_layer4', 'varchar(255)', 'character varying(255)');
+  PERFORM wajar_sync.fit_column('in_wajar_ref_prog_pembelajaran', 'kd_prog_pembelajaran', 'bigint', 'bigint');
+  PERFORM wajar_sync.fit_column('in_wajar_ref_prog_pembelajaran', 'prog_pembelajaran', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_wajar_ref_prog_pembelajaran', 'idp', 'boolean', 'boolean');
+  PERFORM wajar_sync.fit_column('in_wajar_ref_prog_pembelajaran', 'non_idp', 'boolean', 'boolean');
+  PERFORM wajar_sync.fit_column('in_wajar_ref_prog_pembelajaran', 'perlu_tgl_kegiatan', 'boolean', 'boolean');
+  PERFORM wajar_sync.fit_column('in_wajar_ref_prog_pembelajaran', 'sesuai_jp', 'boolean', 'boolean');
+  PERFORM wajar_sync.fit_column('in_wajar_ref_prog_pembelajaran', 'max_jp_hari', 'bigint', 'bigint');
+  PERFORM wajar_sync.fit_column('in_wajar_ref_prog_pembelajaran', 'max_jp_bulan', 'bigint', 'bigint');
+  PERFORM wajar_sync.fit_column('in_wajar_ref_prog_pembelajaran', 'max_jp_tahun', 'bigint', 'bigint');
+  PERFORM wajar_sync.fit_column('in_wajar_ref_prog_pembelajaran', 'standar_jp_hari', 'bigint', 'bigint');
+  PERFORM wajar_sync.fit_column('in_wajar_ref_prog_pembelajaran', 'standar_jp_paket', 'bigint', 'bigint');
+  PERFORM wajar_sync.fit_column('in_wajar_ref_prog_pembelajaran', 'content', 'integer', 'integer');
+  PERFORM wajar_sync.fit_column('in_wajar_ref_prog_pembelajaran', 'contact', 'integer', 'integer');
+  PERFORM wajar_sync.fit_column('in_wajar_ref_prog_pembelajaran', 'context', 'integer', 'integer');
+  PERFORM wajar_sync.fit_column('in_wajar_ref_prog_pembelajaran', 'kd_jns_eviden', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_wajar_ref_prog_pembelajaran', 'status_wajar', 'boolean', 'boolean');
+  PERFORM wajar_sync.fit_column('in_wajar_ref_prog_pembelajaran', 'duplikasi', 'bigint', 'bigint');
+  PERFORM wajar_sync.fit_column('in_wajar_ref_prog_pembelajaran', 'kd_sertifikat', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_wajar_ref_prog_pembelajaran', 'kd_pelatihan_ihc', 'bigint', 'bigint');
+  PERFORM wajar_sync.fit_column('in_wajar_ref_prog_pembelajaran', 'jenis_pembelajaran_layer1', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_wajar_ref_prog_pembelajaran', 'jenis_pembelajaran_layer2', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_wajar_ref_prog_pembelajaran', 'jenis_pembelajaran_layer3', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_wajar_ref_prog_pembelajaran', 'jenis_pembelajaran_layer4', 'text', 'text');
+END $$;
 
 -- Inbox trigger: applies a change from SQL Server if it is newer than the last change of that row.
 -- Runs for new rows and for rows set back to cdc_result = NULL (retry). A change that fails (too long,
@@ -207,6 +273,17 @@ CREATE TABLE IF NOT EXISTS wajar_sync.in_ref_wajar_jenis_eviden (
 );
 ALTER TABLE wajar_sync.in_ref_wajar_jenis_eviden ADD COLUMN IF NOT EXISTS cdc_error text;
 ALTER TABLE wajar_sync.in_ref_wajar_jenis_eviden ADD COLUMN IF NOT EXISTS cdc_attempts integer NOT NULL DEFAULT 0;
+-- Migration: tables made by an older mapping get the columns and types of this one.
+DO $$
+BEGIN
+  PERFORM wajar_sync.fit_column('out_ref_wajar_jenis_eviden', 'nama_jenis_eviden', 'varchar(100)', 'character varying(100)');
+  PERFORM wajar_sync.fit_column('out_ref_wajar_jenis_eviden', 'file', 'boolean', 'boolean');
+  PERFORM wajar_sync.fit_column('out_ref_wajar_jenis_eviden', 'link', 'boolean', 'boolean');
+  PERFORM wajar_sync.fit_column('in_ref_wajar_jenis_eviden', 'kode_jenis_eviden', 'bigint', 'bigint');
+  PERFORM wajar_sync.fit_column('in_ref_wajar_jenis_eviden', 'nama_jenis_eviden', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_ref_wajar_jenis_eviden', 'file', 'boolean', 'boolean');
+  PERFORM wajar_sync.fit_column('in_ref_wajar_jenis_eviden', 'link', 'boolean', 'boolean');
+END $$;
 
 -- Inbox trigger: applies a change from SQL Server if it is newer than the last change of that row.
 -- Runs for new rows and for rows set back to cdc_result = NULL (retry). A change that fails (too long,
@@ -376,6 +453,67 @@ CREATE TABLE IF NOT EXISTS wajar_sync.in_trans_wajar_pembelajaran (
 );
 ALTER TABLE wajar_sync.in_trans_wajar_pembelajaran ADD COLUMN IF NOT EXISTS cdc_error text;
 ALTER TABLE wajar_sync.in_trans_wajar_pembelajaran ADD COLUMN IF NOT EXISTS cdc_attempts integer NOT NULL DEFAULT 0;
+-- Migration: tables made by an older mapping get the columns and types of this one.
+DO $$
+BEGIN
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'npp', 'varchar(8)', 'character varying(8)');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'kode_prog_pembelajaran', 'integer', 'integer');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'nama_pembelajaran', 'varchar(200)', 'character varying(200)');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'penyelenggara', 'varchar(200)', 'character varying(200)');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'lokasi', 'varchar(200)', 'character varying(200)');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'content_jam_pembelajaran', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'content_eviden', 'varchar(200)', 'character varying(200)');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'contact_jam_pembelajaran', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'contact_eviden', 'varchar(200)', 'character varying(200)');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'context_jam_pembelajaran', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'context_eviden', 'varchar(200)', 'character varying(200)');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'catatan', 'varchar(300)', 'character varying(300)');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'tanggal_mulai', 'date', 'date');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'tanggal_akhir', 'date', 'date');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'content_konversi', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'contact_konversi', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'context_konversi', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'status_pembelajaran', 'smallint', 'smallint');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'npp_atasan', 'varchar(8)', 'character varying(8)');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'catatan_atasan', 'varchar(300)', 'character varying(300)');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'flag_penyesuaian', 'smallint', 'smallint');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'content_konversi_penyesuaian', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'contact_konversi_penyesuaian', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'context_konversi_penyesuaian', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'catatan_penyesuaian', 'varchar(1000)', 'character varying(1000)');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'user_penyesuaian', 'varchar(20)', 'character varying(20)');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'tanggal_penyesuaian', 'timestamptz', 'timestamp with time zone');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran', 'fdate', 'timestamptz', 'timestamp with time zone');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'id_pembelajaran', 'bigint', 'bigint');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'npp', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'kode_prog_pembelajaran', 'bigint', 'bigint');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'nama_pembelajaran', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'penyelenggara', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'lokasi', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'content_jam_pembelajaran', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'content_eviden', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'contact_jam_pembelajaran', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'contact_eviden', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'context_jam_pembelajaran', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'context_eviden', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'catatan', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'tanggal_mulai', 'date', 'date');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'tanggal_akhir', 'date', 'date');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'content_konversi', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'contact_konversi', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'context_konversi', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'status_pembelajaran', 'integer', 'integer');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'npp_atasan', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'catatan_atasan', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'flag_penyesuaian', 'integer', 'integer');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'content_konversi_penyesuaian', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'contact_konversi_penyesuaian', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'context_konversi_penyesuaian', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'catatan_penyesuaian', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'user_penyesuaian', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'tanggal_penyesuaian', 'timestamptz', 'timestamp with time zone');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran', 'fdate', 'timestamptz', 'timestamp with time zone');
+END $$;
 
 -- Inbox trigger: applies a change from SQL Server if it is newer than the last change of that row.
 -- Runs for new rows and for rows set back to cdc_result = NULL (retry). A change that fails (too long,
@@ -500,6 +638,17 @@ CREATE TABLE IF NOT EXISTS wajar_sync.in_trans_wajar_pembelajaran_tanggal (
 );
 ALTER TABLE wajar_sync.in_trans_wajar_pembelajaran_tanggal ADD COLUMN IF NOT EXISTS cdc_error text;
 ALTER TABLE wajar_sync.in_trans_wajar_pembelajaran_tanggal ADD COLUMN IF NOT EXISTS cdc_attempts integer NOT NULL DEFAULT 0;
+-- Migration: tables made by an older mapping get the columns and types of this one.
+DO $$
+BEGIN
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_tanggal', 'id_pembelajaran', 'integer', 'integer');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_tanggal', 'tanggal_pembelajaran', 'date', 'date');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_tanggal', 'jam_pembelajaran', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_tanggal', 'id_pembelajaran_tanggal', 'bigint', 'bigint');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_tanggal', 'id_pembelajaran', 'bigint', 'bigint');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_tanggal', 'tanggal_pembelajaran', 'date', 'date');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_tanggal', 'jam_pembelajaran', 'double precision', 'double precision');
+END $$;
 
 -- Inbox trigger: applies a change from SQL Server if it is newer than the last change of that row.
 -- Runs for new rows and for rows set back to cdc_result = NULL (retry). A change that fails (too long,
@@ -624,6 +773,17 @@ CREATE TABLE IF NOT EXISTS wajar_sync.in_trans_wajar_pembelajaran_eviden (
 );
 ALTER TABLE wajar_sync.in_trans_wajar_pembelajaran_eviden ADD COLUMN IF NOT EXISTS cdc_error text;
 ALTER TABLE wajar_sync.in_trans_wajar_pembelajaran_eviden ADD COLUMN IF NOT EXISTS cdc_attempts integer NOT NULL DEFAULT 0;
+-- Migration: tables made by an older mapping get the columns and types of this one.
+DO $$
+BEGIN
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_eviden', 'id_pembelajaran', 'integer', 'integer');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_eviden', 'kode_jenis_eviden', 'integer', 'integer');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_eviden', 'eviden', 'varchar(200)', 'character varying(200)');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_eviden', 'id_pembelajaran_eviden', 'bigint', 'bigint');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_eviden', 'id_pembelajaran', 'bigint', 'bigint');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_eviden', 'kode_jenis_eviden', 'bigint', 'bigint');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_eviden', 'eviden', 'text', 'text');
+END $$;
 
 -- Inbox trigger: applies a change from SQL Server if it is newer than the last change of that row.
 -- Runs for new rows and for rows set back to cdc_result = NULL (retry). A change that fails (too long,
@@ -784,6 +944,53 @@ CREATE TABLE IF NOT EXISTS wajar_sync.in_trans_wajar_pembelajaran_migrasi (
 );
 ALTER TABLE wajar_sync.in_trans_wajar_pembelajaran_migrasi ADD COLUMN IF NOT EXISTS cdc_error text;
 ALTER TABLE wajar_sync.in_trans_wajar_pembelajaran_migrasi ADD COLUMN IF NOT EXISTS cdc_attempts integer NOT NULL DEFAULT 0;
+-- Migration: tables made by an older mapping get the columns and types of this one.
+DO $$
+BEGIN
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_migrasi', 'id_pembelajaran', 'integer', 'integer');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_migrasi', 'npp', 'varchar(8)', 'character varying(8)');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_migrasi', 'kode_prog_pembelajaran', 'integer', 'integer');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_migrasi', 'nama_pembelajaran', 'varchar(200)', 'character varying(200)');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_migrasi', 'penyelenggara', 'varchar(200)', 'character varying(200)');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_migrasi', 'lokasi', 'varchar(200)', 'character varying(200)');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_migrasi', 'content_jam_pembelajaran', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_migrasi', 'content_eviden', 'varchar(200)', 'character varying(200)');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_migrasi', 'contact_jam_pembelajaran', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_migrasi', 'contact_eviden', 'varchar(200)', 'character varying(200)');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_migrasi', 'context_jam_pembelajaran', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_migrasi', 'context_eviden', 'varchar(200)', 'character varying(200)');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_migrasi', 'catatan', 'varchar(300)', 'character varying(300)');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_migrasi', 'tanggal_mulai', 'date', 'date');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_migrasi', 'tanggal_akhir', 'date', 'date');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_migrasi', 'content_konversi', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_migrasi', 'contact_konversi', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_migrasi', 'context_konversi', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_migrasi', 'status_migrasi', 'smallint', 'smallint');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_migrasi', 'npp_atasan', 'varchar(8)', 'character varying(8)');
+  PERFORM wajar_sync.fit_column('out_trans_wajar_pembelajaran_migrasi', 'jabatan', 'varchar(100)', 'character varying(100)');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_migrasi', 'id_pembelajaran_migrasi', 'bigint', 'bigint');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_migrasi', 'id_pembelajaran', 'bigint', 'bigint');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_migrasi', 'npp', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_migrasi', 'kode_prog_pembelajaran', 'bigint', 'bigint');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_migrasi', 'nama_pembelajaran', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_migrasi', 'penyelenggara', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_migrasi', 'lokasi', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_migrasi', 'content_jam_pembelajaran', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_migrasi', 'content_eviden', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_migrasi', 'contact_jam_pembelajaran', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_migrasi', 'contact_eviden', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_migrasi', 'context_jam_pembelajaran', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_migrasi', 'context_eviden', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_migrasi', 'catatan', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_migrasi', 'tanggal_mulai', 'date', 'date');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_migrasi', 'tanggal_akhir', 'date', 'date');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_migrasi', 'content_konversi', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_migrasi', 'contact_konversi', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_migrasi', 'context_konversi', 'double precision', 'double precision');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_migrasi', 'status_migrasi', 'integer', 'integer');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_migrasi', 'npp_atasan', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_trans_wajar_pembelajaran_migrasi', 'jabatan', 'text', 'text');
+END $$;
 
 -- Inbox trigger: applies a change from SQL Server if it is newer than the last change of that row.
 -- Runs for new rows and for rows set back to cdc_result = NULL (retry). A change that fails (too long,
@@ -909,6 +1116,23 @@ CREATE TABLE IF NOT EXISTS wajar_sync.in_map_wajar_kursus_enroll (
 );
 ALTER TABLE wajar_sync.in_map_wajar_kursus_enroll ADD COLUMN IF NOT EXISTS cdc_error text;
 ALTER TABLE wajar_sync.in_map_wajar_kursus_enroll ADD COLUMN IF NOT EXISTS cdc_attempts integer NOT NULL DEFAULT 0;
+-- Migration: tables made by an older mapping get the columns and types of this one.
+DO $$
+BEGIN
+  PERFORM wajar_sync.fit_column('out_map_wajar_kursus_enroll', 'id_kursus_enroll', 'integer', 'integer');
+  PERFORM wajar_sync.fit_column('out_map_wajar_kursus_enroll', 'id_pembelajaran', 'integer', 'integer');
+  PERFORM wajar_sync.fit_column('out_map_wajar_kursus_enroll', 'fdate', 'timestamptz', 'timestamp with time zone');
+  PERFORM wajar_sync.fit_column('out_map_wajar_kursus_enroll', 'fuser', 'varchar(100)', 'character varying(100)');
+  PERFORM wajar_sync.fit_column('out_map_wajar_kursus_enroll', 'ldate', 'timestamptz', 'timestamp with time zone');
+  PERFORM wajar_sync.fit_column('out_map_wajar_kursus_enroll', 'luser', 'varchar(100)', 'character varying(100)');
+  PERFORM wajar_sync.fit_column('in_map_wajar_kursus_enroll', 'id_legacy', 'bigint', 'bigint');
+  PERFORM wajar_sync.fit_column('in_map_wajar_kursus_enroll', 'id_kursus_enroll', 'bigint', 'bigint');
+  PERFORM wajar_sync.fit_column('in_map_wajar_kursus_enroll', 'id_pembelajaran', 'bigint', 'bigint');
+  PERFORM wajar_sync.fit_column('in_map_wajar_kursus_enroll', 'fdate', 'timestamptz', 'timestamp with time zone');
+  PERFORM wajar_sync.fit_column('in_map_wajar_kursus_enroll', 'fuser', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_map_wajar_kursus_enroll', 'ldate', 'timestamptz', 'timestamp with time zone');
+  PERFORM wajar_sync.fit_column('in_map_wajar_kursus_enroll', 'luser', 'text', 'text');
+END $$;
 
 -- Inbox trigger: applies a change from SQL Server if it is newer than the last change of that row.
 -- Runs for new rows and for rows set back to cdc_result = NULL (retry). A change that fails (too long,
@@ -1024,6 +1248,13 @@ CREATE TABLE IF NOT EXISTS wajar_sync.in_ref_pegawai (
 );
 ALTER TABLE wajar_sync.in_ref_pegawai ADD COLUMN IF NOT EXISTS cdc_error text;
 ALTER TABLE wajar_sync.in_ref_pegawai ADD COLUMN IF NOT EXISTS cdc_attempts integer NOT NULL DEFAULT 0;
+-- Migration: tables made by an older mapping get the columns and types of this one.
+DO $$
+BEGIN
+  PERFORM wajar_sync.fit_column('out_ref_pegawai', 'nama', 'varchar(255)', 'character varying(255)');
+  PERFORM wajar_sync.fit_column('in_ref_pegawai', 'npp', 'text', 'text');
+  PERFORM wajar_sync.fit_column('in_ref_pegawai', 'nama', 'text', 'text');
+END $$;
 
 -- Inbox trigger: applies a change from SQL Server if it is newer than the last change of that row.
 -- Runs for new rows and for rows set back to cdc_result = NULL (retry). A change that fails (too long,
@@ -1248,6 +1479,319 @@ BEGIN
     ALTER PUBLICATION wajar_ob_publication SET TABLE wajar_sync.out_wajar_ref_prog_pembelajaran, wajar_sync.out_ref_wajar_jenis_eviden, wajar_sync.out_trans_wajar_pembelajaran, wajar_sync.out_trans_wajar_pembelajaran_tanggal, wajar_sync.out_trans_wajar_pembelajaran_eviden, wajar_sync.out_trans_wajar_pembelajaran_migrasi, wajar_sync.out_map_wajar_kursus_enroll, wajar_sync.out_ref_pegawai, wajar_sync.heartbeat;
   END IF;
 END $$;
+
+-- ---------------------------------------------------------------- schema drift
+-- ddl_guard = 'log' (default): ALTER or DROP of a business table is written to wajar_sync.ddl_log.
+-- 'block': refused until the mapping is updated (UPDATE wajar_sync.settings SET value = 'block' WHERE name = 'ddl_guard');
+-- a refused command is not logged (its transaction is rolled back), only reported to whoever ran it.
+CREATE TABLE IF NOT EXISTS wajar_sync.settings (name text PRIMARY KEY, value text NOT NULL);
+INSERT INTO wajar_sync.settings VALUES ('ddl_guard', 'log') ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS wajar_sync.ddl_log (
+    id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    at         timestamptz NOT NULL DEFAULT now(),
+    login      text    NOT NULL,
+    event      text    NOT NULL,
+    table_name text    NOT NULL,
+    blocked    boolean NOT NULL,
+    command    text
+);
+CREATE OR REPLACE FUNCTION wajar_sync.ddl_guard() RETURNS event_trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE hit text;
+BEGIN
+  IF TG_EVENT = 'ddl_command_end' THEN
+    SELECT string_agg(DISTINCT n.nspname || '.' || c.relname, ', ') INTO hit
+    FROM pg_event_trigger_ddl_commands() d JOIN pg_class c ON c.oid = d.objid JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE d.classid = 'pg_class'::regclass AND n.nspname || '.' || c.relname IN ('public.wajar_ref_prog_pembelajaran', 'public.ref_wajar_jenis_eviden', 'public.trans_wajar_pembelajaran', 'public.trans_wajar_pembelajaran_tanggal', 'public.trans_wajar_pembelajaran_eviden', 'public.trans_wajar_pembelajaran_migrasi', 'public.map_wajar_kursus_enroll', 'public.ref_pegawai');
+  ELSE
+    SELECT string_agg(DISTINCT schema_name || '.' || object_name, ', ') INTO hit
+    FROM pg_event_trigger_dropped_objects()
+    WHERE object_type = 'table' AND schema_name || '.' || object_name IN ('public.wajar_ref_prog_pembelajaran', 'public.ref_wajar_jenis_eviden', 'public.trans_wajar_pembelajaran', 'public.trans_wajar_pembelajaran_tanggal', 'public.trans_wajar_pembelajaran_eviden', 'public.trans_wajar_pembelajaran_migrasi', 'public.map_wajar_kursus_enroll', 'public.ref_pegawai');
+  END IF;
+  IF hit IS NULL THEN RETURN; END IF;
+  IF EXISTS (SELECT 1 FROM wajar_sync.settings WHERE name = 'ddl_guard' AND value = 'block') THEN
+    RAISE EXCEPTION 'WAJAR: % is synced and wajar_sync.settings ddl_guard = block', hit
+      USING HINT = 'Update wajar/tables.json and run scripts/migrate.sh first, or set ddl_guard to log.';
+  END IF;
+  INSERT INTO wajar_sync.ddl_log (login, event, table_name, blocked, command) VALUES (session_user, TG_TAG, hit, false, current_query());
+END $$;
+-- Event triggers need a superuser. Without one, the setup goes on and schema_drift is the only check.
+DO $$
+BEGIN
+  IF (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) THEN
+    DROP EVENT TRIGGER IF EXISTS wajar_sync_ddl_guard;
+    DROP EVENT TRIGGER IF EXISTS wajar_sync_ddl_guard_drop;
+    CREATE EVENT TRIGGER wajar_sync_ddl_guard ON ddl_command_end WHEN TAG IN ('ALTER TABLE')
+      EXECUTE FUNCTION wajar_sync.ddl_guard();
+    CREATE EVENT TRIGGER wajar_sync_ddl_guard_drop ON sql_drop WHEN TAG IN ('DROP TABLE')
+      EXECUTE FUNCTION wajar_sync.ddl_guard();
+  ELSE
+    RAISE NOTICE 'not a superuser: event trigger wajar_sync_ddl_guard not created; check wajar_sync.schema_drift instead';
+  END IF;
+END $$;
+
+-- Rows only where something needs attention. MISSING / TYPE / LONGER: the business table no longer fits
+-- tables.json (LONGER makes application writes fail). OUTBOX OUTDATED: tables.json changed but setup-db.sh
+-- (scripts/migrate.sh) has not run. UNMAPPED: a business column that is not synced (information).
+CREATE OR REPLACE VIEW wajar_sync.schema_drift AS
+WITH e(tbl, col, typ, len, out_type) AS (VALUES
+        ('wajar_ref_prog_pembelajaran', 'kd_prog_pembelajaran', 'integer', NULL, 'integer'),
+        ('wajar_ref_prog_pembelajaran', 'prog_pembelajaran', 'character varying', 200, 'character varying(200)'),
+        ('wajar_ref_prog_pembelajaran', 'idp', 'boolean', NULL, 'boolean'),
+        ('wajar_ref_prog_pembelajaran', 'non_idp', 'boolean', NULL, 'boolean'),
+        ('wajar_ref_prog_pembelajaran', 'perlu_tgl_kegiatan', 'boolean', NULL, 'boolean'),
+        ('wajar_ref_prog_pembelajaran', 'sesuai_jp', 'boolean', NULL, 'boolean'),
+        ('wajar_ref_prog_pembelajaran', 'max_jp_hari', 'integer', NULL, 'integer'),
+        ('wajar_ref_prog_pembelajaran', 'max_jp_bulan', 'integer', NULL, 'integer'),
+        ('wajar_ref_prog_pembelajaran', 'max_jp_tahun', 'integer', NULL, 'integer'),
+        ('wajar_ref_prog_pembelajaran', 'standar_jp_hari', 'integer', NULL, 'integer'),
+        ('wajar_ref_prog_pembelajaran', 'standar_jp_paket', 'integer', NULL, 'integer'),
+        ('wajar_ref_prog_pembelajaran', 'content', 'smallint', NULL, 'smallint'),
+        ('wajar_ref_prog_pembelajaran', 'contact', 'smallint', NULL, 'smallint'),
+        ('wajar_ref_prog_pembelajaran', 'context', 'smallint', NULL, 'smallint'),
+        ('wajar_ref_prog_pembelajaran', 'kd_jns_eviden', 'character varying', 20, 'character varying(20)'),
+        ('wajar_ref_prog_pembelajaran', 'status_wajar', 'boolean', NULL, 'boolean'),
+        ('wajar_ref_prog_pembelajaran', 'duplikasi', 'integer', NULL, 'integer'),
+        ('wajar_ref_prog_pembelajaran', 'kd_sertifikat', 'character varying', 255, 'character varying(255)'),
+        ('wajar_ref_prog_pembelajaran', 'kd_pelatihan_ihc', 'integer', NULL, 'integer'),
+        ('wajar_ref_prog_pembelajaran', 'jenis_pembelajaran_layer1', 'character varying', 255, 'character varying(255)'),
+        ('wajar_ref_prog_pembelajaran', 'jenis_pembelajaran_layer2', 'character varying', 255, 'character varying(255)'),
+        ('wajar_ref_prog_pembelajaran', 'jenis_pembelajaran_layer3', 'character varying', 255, 'character varying(255)'),
+        ('wajar_ref_prog_pembelajaran', 'jenis_pembelajaran_layer4', 'character varying', 255, 'character varying(255)'),
+        ('ref_wajar_jenis_eviden', 'kode_jenis_eviden', 'integer', NULL, 'integer'),
+        ('ref_wajar_jenis_eviden', 'nama_jenis_eviden', 'character varying', 100, 'character varying(100)'),
+        ('ref_wajar_jenis_eviden', 'file', 'boolean', NULL, 'boolean'),
+        ('ref_wajar_jenis_eviden', 'link', 'boolean', NULL, 'boolean'),
+        ('trans_wajar_pembelajaran', 'id_pembelajaran', 'integer', NULL, 'integer'),
+        ('trans_wajar_pembelajaran', 'npp', 'character varying', 8, 'character varying(8)'),
+        ('trans_wajar_pembelajaran', 'kode_prog_pembelajaran', 'integer', NULL, 'integer'),
+        ('trans_wajar_pembelajaran', 'nama_pembelajaran', 'character varying', 200, 'character varying(200)'),
+        ('trans_wajar_pembelajaran', 'penyelenggara', 'character varying', 200, 'character varying(200)'),
+        ('trans_wajar_pembelajaran', 'lokasi', 'character varying', 200, 'character varying(200)'),
+        ('trans_wajar_pembelajaran', 'content_jam_pembelajaran', 'double precision', NULL, 'double precision'),
+        ('trans_wajar_pembelajaran', 'content_eviden', 'character varying', 200, 'character varying(200)'),
+        ('trans_wajar_pembelajaran', 'contact_jam_pembelajaran', 'double precision', NULL, 'double precision'),
+        ('trans_wajar_pembelajaran', 'contact_eviden', 'character varying', 200, 'character varying(200)'),
+        ('trans_wajar_pembelajaran', 'context_jam_pembelajaran', 'double precision', NULL, 'double precision'),
+        ('trans_wajar_pembelajaran', 'context_eviden', 'character varying', 200, 'character varying(200)'),
+        ('trans_wajar_pembelajaran', 'catatan', 'character varying', 300, 'character varying(300)'),
+        ('trans_wajar_pembelajaran', 'tanggal_mulai', 'date', NULL, 'date'),
+        ('trans_wajar_pembelajaran', 'tanggal_akhir', 'date', NULL, 'date'),
+        ('trans_wajar_pembelajaran', 'content_konversi', 'double precision', NULL, 'double precision'),
+        ('trans_wajar_pembelajaran', 'contact_konversi', 'double precision', NULL, 'double precision'),
+        ('trans_wajar_pembelajaran', 'context_konversi', 'double precision', NULL, 'double precision'),
+        ('trans_wajar_pembelajaran', 'status_pembelajaran', 'smallint', NULL, 'smallint'),
+        ('trans_wajar_pembelajaran', 'npp_atasan', 'character varying', 8, 'character varying(8)'),
+        ('trans_wajar_pembelajaran', 'catatan_atasan', 'character varying', 300, 'character varying(300)'),
+        ('trans_wajar_pembelajaran', 'flag_penyesuaian', 'smallint', NULL, 'smallint'),
+        ('trans_wajar_pembelajaran', 'content_konversi_penyesuaian', 'double precision', NULL, 'double precision'),
+        ('trans_wajar_pembelajaran', 'contact_konversi_penyesuaian', 'double precision', NULL, 'double precision'),
+        ('trans_wajar_pembelajaran', 'context_konversi_penyesuaian', 'double precision', NULL, 'double precision'),
+        ('trans_wajar_pembelajaran', 'catatan_penyesuaian', 'character varying', 1000, 'character varying(1000)'),
+        ('trans_wajar_pembelajaran', 'user_penyesuaian', 'character varying', 20, 'character varying(20)'),
+        ('trans_wajar_pembelajaran', 'tanggal_penyesuaian', 'timestamp with time zone', NULL, 'timestamp with time zone'),
+        ('trans_wajar_pembelajaran', 'fdate', 'timestamp with time zone', NULL, 'timestamp with time zone'),
+        ('trans_wajar_pembelajaran_tanggal', 'id_pembelajaran_tanggal', 'integer', NULL, 'integer'),
+        ('trans_wajar_pembelajaran_tanggal', 'id_pembelajaran', 'integer', NULL, 'integer'),
+        ('trans_wajar_pembelajaran_tanggal', 'tanggal_pembelajaran', 'date', NULL, 'date'),
+        ('trans_wajar_pembelajaran_tanggal', 'jam_pembelajaran', 'double precision', NULL, 'double precision'),
+        ('trans_wajar_pembelajaran_eviden', 'id_pembelajaran_eviden', 'integer', NULL, 'integer'),
+        ('trans_wajar_pembelajaran_eviden', 'id_pembelajaran', 'integer', NULL, 'integer'),
+        ('trans_wajar_pembelajaran_eviden', 'kode_jenis_eviden', 'integer', NULL, 'integer'),
+        ('trans_wajar_pembelajaran_eviden', 'eviden', 'character varying', 200, 'character varying(200)'),
+        ('trans_wajar_pembelajaran_migrasi', 'id_pembelajaran_migrasi', 'integer', NULL, 'integer'),
+        ('trans_wajar_pembelajaran_migrasi', 'id_pembelajaran', 'integer', NULL, 'integer'),
+        ('trans_wajar_pembelajaran_migrasi', 'npp', 'character varying', 8, 'character varying(8)'),
+        ('trans_wajar_pembelajaran_migrasi', 'kode_prog_pembelajaran', 'integer', NULL, 'integer'),
+        ('trans_wajar_pembelajaran_migrasi', 'nama_pembelajaran', 'character varying', 200, 'character varying(200)'),
+        ('trans_wajar_pembelajaran_migrasi', 'penyelenggara', 'character varying', 200, 'character varying(200)'),
+        ('trans_wajar_pembelajaran_migrasi', 'lokasi', 'character varying', 200, 'character varying(200)'),
+        ('trans_wajar_pembelajaran_migrasi', 'content_jam_pembelajaran', 'double precision', NULL, 'double precision'),
+        ('trans_wajar_pembelajaran_migrasi', 'content_eviden', 'character varying', 200, 'character varying(200)'),
+        ('trans_wajar_pembelajaran_migrasi', 'contact_jam_pembelajaran', 'double precision', NULL, 'double precision'),
+        ('trans_wajar_pembelajaran_migrasi', 'contact_eviden', 'character varying', 200, 'character varying(200)'),
+        ('trans_wajar_pembelajaran_migrasi', 'context_jam_pembelajaran', 'double precision', NULL, 'double precision'),
+        ('trans_wajar_pembelajaran_migrasi', 'context_eviden', 'character varying', 200, 'character varying(200)'),
+        ('trans_wajar_pembelajaran_migrasi', 'catatan', 'character varying', 300, 'character varying(300)'),
+        ('trans_wajar_pembelajaran_migrasi', 'tanggal_mulai', 'date', NULL, 'date'),
+        ('trans_wajar_pembelajaran_migrasi', 'tanggal_akhir', 'date', NULL, 'date'),
+        ('trans_wajar_pembelajaran_migrasi', 'content_konversi', 'double precision', NULL, 'double precision'),
+        ('trans_wajar_pembelajaran_migrasi', 'contact_konversi', 'double precision', NULL, 'double precision'),
+        ('trans_wajar_pembelajaran_migrasi', 'context_konversi', 'double precision', NULL, 'double precision'),
+        ('trans_wajar_pembelajaran_migrasi', 'status_migrasi', 'smallint', NULL, 'smallint'),
+        ('trans_wajar_pembelajaran_migrasi', 'npp_atasan', 'character varying', 8, 'character varying(8)'),
+        ('trans_wajar_pembelajaran_migrasi', 'jabatan', 'character varying', 100, 'character varying(100)'),
+        ('map_wajar_kursus_enroll', 'id_legacy', 'integer', NULL, 'integer'),
+        ('map_wajar_kursus_enroll', 'id_kursus_enroll', 'integer', NULL, 'integer'),
+        ('map_wajar_kursus_enroll', 'id_pembelajaran', 'integer', NULL, 'integer'),
+        ('map_wajar_kursus_enroll', 'fdate', 'timestamp with time zone', NULL, 'timestamp with time zone'),
+        ('map_wajar_kursus_enroll', 'fuser', 'character varying', 100, 'character varying(100)'),
+        ('map_wajar_kursus_enroll', 'ldate', 'timestamp with time zone', NULL, 'timestamp with time zone'),
+        ('map_wajar_kursus_enroll', 'luser', 'character varying', 100, 'character varying(100)'),
+        ('ref_pegawai', 'npp', 'character varying', 8, 'character varying(8)'),
+        ('ref_pegawai', 'nama', 'character varying', 255, 'character varying(255)')),
+k(tbl, col) AS (VALUES
+        ('wajar_ref_prog_pembelajaran', 'kd_prog_pembelajaran'),
+        ('wajar_ref_prog_pembelajaran', 'prog_pembelajaran'),
+        ('wajar_ref_prog_pembelajaran', 'idp'),
+        ('wajar_ref_prog_pembelajaran', 'non_idp'),
+        ('wajar_ref_prog_pembelajaran', 'perlu_tgl_kegiatan'),
+        ('wajar_ref_prog_pembelajaran', 'sesuai_jp'),
+        ('wajar_ref_prog_pembelajaran', 'max_jp_hari'),
+        ('wajar_ref_prog_pembelajaran', 'max_jp_bulan'),
+        ('wajar_ref_prog_pembelajaran', 'max_jp_tahun'),
+        ('wajar_ref_prog_pembelajaran', 'standar_jp_hari'),
+        ('wajar_ref_prog_pembelajaran', 'standar_jp_paket'),
+        ('wajar_ref_prog_pembelajaran', 'content'),
+        ('wajar_ref_prog_pembelajaran', 'contact'),
+        ('wajar_ref_prog_pembelajaran', 'context'),
+        ('wajar_ref_prog_pembelajaran', 'kd_jns_eviden'),
+        ('wajar_ref_prog_pembelajaran', 'status_wajar'),
+        ('wajar_ref_prog_pembelajaran', 'duplikasi'),
+        ('wajar_ref_prog_pembelajaran', 'kd_sertifikat'),
+        ('wajar_ref_prog_pembelajaran', 'kd_pelatihan_ihc'),
+        ('wajar_ref_prog_pembelajaran', 'jenis_pembelajaran_layer1'),
+        ('wajar_ref_prog_pembelajaran', 'jenis_pembelajaran_layer2'),
+        ('wajar_ref_prog_pembelajaran', 'jenis_pembelajaran_layer3'),
+        ('wajar_ref_prog_pembelajaran', 'jenis_pembelajaran_layer4'),
+        ('wajar_ref_prog_pembelajaran', 'ldate'),
+        ('wajar_ref_prog_pembelajaran', 'luser'),
+        ('ref_wajar_jenis_eviden', 'kode_jenis_eviden'),
+        ('ref_wajar_jenis_eviden', 'nama_jenis_eviden'),
+        ('ref_wajar_jenis_eviden', 'file'),
+        ('ref_wajar_jenis_eviden', 'link'),
+        ('ref_wajar_jenis_eviden', 'ldate'),
+        ('ref_wajar_jenis_eviden', 'luser'),
+        ('ref_wajar_jenis_eviden', 'id'),
+        ('ref_wajar_jenis_eviden', 'fdate'),
+        ('ref_wajar_jenis_eviden', 'fuser'),
+        ('ref_wajar_jenis_eviden', 'flag_status'),
+        ('trans_wajar_pembelajaran', 'id_pembelajaran'),
+        ('trans_wajar_pembelajaran', 'npp'),
+        ('trans_wajar_pembelajaran', 'kode_prog_pembelajaran'),
+        ('trans_wajar_pembelajaran', 'nama_pembelajaran'),
+        ('trans_wajar_pembelajaran', 'penyelenggara'),
+        ('trans_wajar_pembelajaran', 'lokasi'),
+        ('trans_wajar_pembelajaran', 'content_jam_pembelajaran'),
+        ('trans_wajar_pembelajaran', 'content_eviden'),
+        ('trans_wajar_pembelajaran', 'contact_jam_pembelajaran'),
+        ('trans_wajar_pembelajaran', 'contact_eviden'),
+        ('trans_wajar_pembelajaran', 'context_jam_pembelajaran'),
+        ('trans_wajar_pembelajaran', 'context_eviden'),
+        ('trans_wajar_pembelajaran', 'catatan'),
+        ('trans_wajar_pembelajaran', 'tanggal_mulai'),
+        ('trans_wajar_pembelajaran', 'tanggal_akhir'),
+        ('trans_wajar_pembelajaran', 'content_konversi'),
+        ('trans_wajar_pembelajaran', 'contact_konversi'),
+        ('trans_wajar_pembelajaran', 'context_konversi'),
+        ('trans_wajar_pembelajaran', 'status_pembelajaran'),
+        ('trans_wajar_pembelajaran', 'npp_atasan'),
+        ('trans_wajar_pembelajaran', 'catatan_atasan'),
+        ('trans_wajar_pembelajaran', 'flag_penyesuaian'),
+        ('trans_wajar_pembelajaran', 'content_konversi_penyesuaian'),
+        ('trans_wajar_pembelajaran', 'contact_konversi_penyesuaian'),
+        ('trans_wajar_pembelajaran', 'context_konversi_penyesuaian'),
+        ('trans_wajar_pembelajaran', 'catatan_penyesuaian'),
+        ('trans_wajar_pembelajaran', 'user_penyesuaian'),
+        ('trans_wajar_pembelajaran', 'tanggal_penyesuaian'),
+        ('trans_wajar_pembelajaran', 'fdate'),
+        ('trans_wajar_pembelajaran', 'ldate'),
+        ('trans_wajar_pembelajaran', 'luser'),
+        ('trans_wajar_pembelajaran', 'id'),
+        ('trans_wajar_pembelajaran', 'fuser'),
+        ('trans_wajar_pembelajaran', 'flag_status'),
+        ('trans_wajar_pembelajaran_tanggal', 'id_pembelajaran_tanggal'),
+        ('trans_wajar_pembelajaran_tanggal', 'id_pembelajaran'),
+        ('trans_wajar_pembelajaran_tanggal', 'tanggal_pembelajaran'),
+        ('trans_wajar_pembelajaran_tanggal', 'jam_pembelajaran'),
+        ('trans_wajar_pembelajaran_tanggal', 'ldate'),
+        ('trans_wajar_pembelajaran_tanggal', 'luser'),
+        ('trans_wajar_pembelajaran_tanggal', 'id'),
+        ('trans_wajar_pembelajaran_tanggal', 'fdate'),
+        ('trans_wajar_pembelajaran_tanggal', 'fuser'),
+        ('trans_wajar_pembelajaran_tanggal', 'flag_status'),
+        ('trans_wajar_pembelajaran_eviden', 'id_pembelajaran_eviden'),
+        ('trans_wajar_pembelajaran_eviden', 'id_pembelajaran'),
+        ('trans_wajar_pembelajaran_eviden', 'kode_jenis_eviden'),
+        ('trans_wajar_pembelajaran_eviden', 'eviden'),
+        ('trans_wajar_pembelajaran_eviden', 'ldate'),
+        ('trans_wajar_pembelajaran_eviden', 'luser'),
+        ('trans_wajar_pembelajaran_eviden', 'id'),
+        ('trans_wajar_pembelajaran_eviden', 'fdate'),
+        ('trans_wajar_pembelajaran_eviden', 'fuser'),
+        ('trans_wajar_pembelajaran_eviden', 'flag_status'),
+        ('trans_wajar_pembelajaran_migrasi', 'id_pembelajaran_migrasi'),
+        ('trans_wajar_pembelajaran_migrasi', 'id_pembelajaran'),
+        ('trans_wajar_pembelajaran_migrasi', 'npp'),
+        ('trans_wajar_pembelajaran_migrasi', 'kode_prog_pembelajaran'),
+        ('trans_wajar_pembelajaran_migrasi', 'nama_pembelajaran'),
+        ('trans_wajar_pembelajaran_migrasi', 'penyelenggara'),
+        ('trans_wajar_pembelajaran_migrasi', 'lokasi'),
+        ('trans_wajar_pembelajaran_migrasi', 'content_jam_pembelajaran'),
+        ('trans_wajar_pembelajaran_migrasi', 'content_eviden'),
+        ('trans_wajar_pembelajaran_migrasi', 'contact_jam_pembelajaran'),
+        ('trans_wajar_pembelajaran_migrasi', 'contact_eviden'),
+        ('trans_wajar_pembelajaran_migrasi', 'context_jam_pembelajaran'),
+        ('trans_wajar_pembelajaran_migrasi', 'context_eviden'),
+        ('trans_wajar_pembelajaran_migrasi', 'catatan'),
+        ('trans_wajar_pembelajaran_migrasi', 'tanggal_mulai'),
+        ('trans_wajar_pembelajaran_migrasi', 'tanggal_akhir'),
+        ('trans_wajar_pembelajaran_migrasi', 'content_konversi'),
+        ('trans_wajar_pembelajaran_migrasi', 'contact_konversi'),
+        ('trans_wajar_pembelajaran_migrasi', 'context_konversi'),
+        ('trans_wajar_pembelajaran_migrasi', 'status_migrasi'),
+        ('trans_wajar_pembelajaran_migrasi', 'npp_atasan'),
+        ('trans_wajar_pembelajaran_migrasi', 'jabatan'),
+        ('trans_wajar_pembelajaran_migrasi', 'ldate'),
+        ('trans_wajar_pembelajaran_migrasi', 'luser'),
+        ('trans_wajar_pembelajaran_migrasi', 'id'),
+        ('trans_wajar_pembelajaran_migrasi', 'fdate'),
+        ('trans_wajar_pembelajaran_migrasi', 'fuser'),
+        ('trans_wajar_pembelajaran_migrasi', 'flag_status'),
+        ('map_wajar_kursus_enroll', 'id_legacy'),
+        ('map_wajar_kursus_enroll', 'id_kursus_enroll'),
+        ('map_wajar_kursus_enroll', 'id_pembelajaran'),
+        ('map_wajar_kursus_enroll', 'fdate'),
+        ('map_wajar_kursus_enroll', 'fuser'),
+        ('map_wajar_kursus_enroll', 'ldate'),
+        ('map_wajar_kursus_enroll', 'luser'),
+        ('map_wajar_kursus_enroll', 'id'),
+        ('map_wajar_kursus_enroll', 'flag_status'),
+        ('ref_pegawai', 'npp'),
+        ('ref_pegawai', 'nama'),
+        ('ref_pegawai', 'ldate'),
+        ('ref_pegawai', 'luser'),
+        ('ref_pegawai', 'id'),
+        ('ref_pegawai', 'fdate'),
+        ('ref_pegawai', 'fuser'),
+        ('ref_pegawai', 'flag_status')),
+b AS (
+    SELECT e.tbl, e.col, e.typ || COALESCE('(' || e.len || ')', '') AS expected,
+           format_type(a.atttypid, a.atttypmod) AS actual,
+           CASE WHEN to_regclass('public.' || quote_ident(e.tbl)) IS NULL THEN 'MISSING TABLE'
+                WHEN a.attname IS NULL THEN 'MISSING COLUMN: dropped or renamed; application writes fail'
+                WHEN e.len IS NOT NULL AND a.atttypid NOT IN ('varchar'::regtype, 'bpchar'::regtype)
+                     THEN 'TYPE DIFFERS: update tables.json'
+                WHEN e.len IS NOT NULL AND (a.atttypmod < 0 OR a.atttypmod - 4 > e.len)
+                     THEN 'LONGER: update tables.json; longer values make application writes fail'
+                WHEN e.len IS NOT NULL THEN 'OK'
+                WHEN a.atttypid::regtype::text = e.typ
+                  OR (e.typ = 'integer' AND a.atttypid = 'smallint'::regtype)
+                  OR (e.typ = 'double precision' AND a.atttypid IN ('real'::regtype, 'integer'::regtype, 'smallint'::regtype)) THEN 'OK'
+                ELSE 'TYPE DIFFERS: update tables.json' END AS status
+    FROM e LEFT JOIN pg_attribute a
+      ON a.attrelid = to_regclass('public.' || quote_ident(e.tbl)) AND a.attname = e.col AND a.attnum > 0 AND NOT a.attisdropped)
+SELECT tbl AS table_name, col AS column_name, expected, actual, status FROM b WHERE status <> 'OK'
+UNION ALL
+SELECT 'out_' || e.tbl, e.col, e.out_type, format_type(o.atttypid, o.atttypmod), 'OUTBOX OUTDATED: run scripts/migrate.sh'
+FROM e LEFT JOIN pg_attribute o
+  ON o.attrelid = to_regclass('wajar_sync.' || quote_ident('out_' || e.tbl)) AND o.attname = e.col AND o.attnum > 0 AND NOT o.attisdropped
+WHERE o.attname IS NULL OR format_type(o.atttypid, o.atttypmod) <> e.out_type
+UNION ALL
+SELECT c.relname::text, a.attname::text, NULL, format_type(a.atttypid, a.atttypmod), 'UNMAPPED: not synced'
+FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+WHERE a.attrelid IN (to_regclass('public.wajar_ref_prog_pembelajaran'), to_regclass('public.ref_wajar_jenis_eviden'), to_regclass('public.trans_wajar_pembelajaran'), to_regclass('public.trans_wajar_pembelajaran_tanggal'), to_regclass('public.trans_wajar_pembelajaran_eviden'), to_regclass('public.trans_wajar_pembelajaran_migrasi'), to_regclass('public.map_wajar_kursus_enroll'), to_regclass('public.ref_pegawai')) AND a.attnum > 0 AND NOT a.attisdropped
+  AND NOT EXISTS (SELECT 1 FROM k WHERE k.tbl = c.relname AND k.col = a.attname);
 
 -- Source role (Debezium): reads the outbox only. The connector creates slot wajar_ob_slot on first start.
 DO $$

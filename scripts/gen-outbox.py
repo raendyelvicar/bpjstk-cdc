@@ -34,7 +34,10 @@ import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-M = json.load(open(os.path.join(ROOT, "wajar", "tables.json")))
+# WAJAR_TABLES / WAJAR_OUT: another mapping and output folder (the migration test uses them). With
+# WAJAR_OUT set, the business tables in wajar/init are not written.
+M = json.load(open(os.environ.get("WAJAR_TABLES") or os.path.join(ROOT, "wajar", "tables.json")))
+OUTDIR = os.environ.get("WAJAR_OUT") or os.path.join(ROOT, "wajar", "outbox")
 MS, PG = M["mssql"], M["pg"]
 MSDB, MSS, PGS = MS["db"], MS["schema"], PG["schema"]
 SYNC = "wajar_sync"                       # schema of the new tables on both sides
@@ -51,7 +54,7 @@ PG_STD_DEFAULT = {"fdate": "now()", "ldate": "now()", "fuser": "'system'", "luse
 
 
 def out(path, text):
-    full = os.path.join(ROOT, "wajar", "outbox", path)
+    full = os.path.join(OUTDIR, path)
     os.makedirs(os.path.dirname(full), exist_ok=True)
     with open(full, "w") as f:
         f.write(text if text.endswith("\n") else text + "\n")
@@ -91,6 +94,25 @@ def pg_in_type(c):
     return {"integer": "bigint", "smallint": "integer"}.get(ty, ty)
 
 
+def ms_sys(decl):
+    """(sys.columns type name, max_length) of a SQL Server column declaration, to tell whether it changed."""
+    m = re.fullmatch(r"(N?VARCHAR)\((\d+|MAX)\)", decl)
+    if m:
+        name = m.group(1).lower()
+        return name, -1 if m.group(2) == "MAX" else int(m.group(2)) * (2 if name == "nvarchar" else 1)
+    return {"INT": ("int", 4), "BIGINT": ("bigint", 8), "TINYINT": ("tinyint", 1), "BIT": ("bit", 1),
+            "FLOAT(53)": ("float", 8), "DATE": ("date", 3), "DATETIME": ("datetime", 8),
+            "DATETIME2(7)": ("datetime2", 8)}[decl]
+
+
+def pg_canon(decl):
+    """format_type() of a PostgreSQL column declaration, to tell whether it changed."""
+    m = re.fullmatch(r"varchar\((\d+)\)", decl)
+    if m:
+        return f"character varying({m.group(1)})"
+    return {"timestamptz": "timestamp with time zone", "timestamp": "timestamp without time zone"}.get(decl, decl)
+
+
 def cols(t):
     """Columns that travel: mapped, and present on both sides without adding anything."""
     return [c for c in t["columns"] if c[0] not in t["add_mssql"] and c[1] not in t["add_pg"]]
@@ -127,6 +149,48 @@ CREATE TABLE [{SYNC}].[row_meta] (
 GO
 IF NOT EXISTS (SELECT 1 FROM sys.databases WHERE name = DB_NAME() AND is_cdc_enabled = 1)
     EXEC sys.sp_cdc_enable_db;
+GO
+-- Migration: brings an outbox / inbox column to the type tables.json gives it. Adds it when missing,
+-- changes its type when it differs; never drops a column (a column left out of the mapping stays,
+-- NULL). CREATE TABLE IF NOT EXISTS alone would leave a table made by an older mapping unchanged.
+CREATE OR ALTER PROCEDURE [{SYNC}].[fit_column] @tbl SYSNAME, @col SYSNAME, @decl NVARCHAR(100), @type SYSNAME, @len SMALLINT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @full NVARCHAR(300) = N'[{SYNC}].' + QUOTENAME(@tbl), @sql NVARCHAR(600);
+    IF COL_LENGTH(@full, @col) IS NULL
+        SET @sql = N'ALTER TABLE ' + @full + N' ADD ' + QUOTENAME(@col) + N' ' + @decl + N' NULL';
+    ELSE IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID(@full) AND name = @col
+                                                    AND system_type_id = TYPE_ID(@type) AND max_length = @len)
+        SET @sql = N'ALTER TABLE ' + @full + N' ALTER COLUMN ' + QUOTENAME(@col) + N' ' + @decl + N' NULL';
+    IF @sql IS NOT NULL
+    BEGIN
+        PRINT N'migrate: ' + @sql;
+        EXEC (@sql);
+    END;
+END;
+GO
+-- After a migration, once Debezium reads the newest capture instance (a change made after the migration has
+-- arrived on PostgreSQL): drops the older capture instance of every outbox. SQL Server allows two per table.
+CREATE OR ALTER PROCEDURE [{SYNC}].[drop_old_capture_instances]
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @ci SYSNAME;
+    DECLARE old CURSOR LOCAL FAST_FORWARD FOR
+        SELECT ct.capture_instance FROM cdc.change_tables ct
+        WHERE OBJECT_SCHEMA_NAME(ct.source_object_id) = N'{SYNC}'
+          AND EXISTS (SELECT 1 FROM cdc.change_tables n WHERE n.source_object_id = ct.source_object_id AND n.create_date > ct.create_date);
+    OPEN old;
+    FETCH NEXT FROM old INTO @ci;
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        DECLARE @src SYSNAME = (SELECT OBJECT_NAME(source_object_id) FROM cdc.change_tables WHERE capture_instance = @ci);
+        PRINT N'dropping capture instance ' + @ci;
+        EXEC sys.sp_cdc_disable_table @source_schema = N'{SYNC}', @source_name = @src, @capture_instance = @ci;
+        FETCH NEXT FROM old INTO @ci;
+    END;
+END;
 GO
 """]
     for t in tables:
@@ -189,7 +253,7 @@ BEGIN
     EXEC msdb.dbo.sp_add_jobserver @job_name = N'wajar_sync_retry_{MSDB}';
 END;
 GO
--- Sink login: writes the inbox tables only. The inbox triggers apply changes as the table owner.
+{ms_drift(tables)}-- Sink login: writes the inbox tables only. The inbox triggers apply changes as the table owner.
 USE master;
 GO
 IF SUSER_ID(N'$(SINK_USER)') IS NULL
@@ -203,6 +267,108 @@ IF USER_ID(N'$(SINK_USER)') IS NULL CREATE USER [$(SINK_USER)] FOR LOGIN [$(SINK
         s.append(f"GRANT SELECT, INSERT, UPDATE ON [{SYNC}].[in_{t['mssql']}] TO [$(SINK_USER)];\n")
     s.append("GO\n")
     return "".join(s)
+
+
+def ms_drift(tables):
+    """Schema drift: a DDL trigger that logs (or blocks) ALTER / DROP / RENAME on the business tables, and a view
+    comparing the business tables, outboxes and capture instances with tables.json."""
+    names = ", ".join(f"N'{t['mssql']}'" for t in tables)
+    exp = ",\n    ".join(
+        f"(N'{t['mssql']}', N'{c[0]}', N'{ms_expect(c[2])[0]}', {null(ms_expect(c[2])[1])}, "
+        f"N'{ms_sys(ms_type(c[2]))[0]}', {ms_sys(ms_type(c[2]))[1]})" for t in tables for c in cols(t))
+    known = ",\n    ".join(f"(N'{t['mssql']}', N'{c[0]}')" for t in tables for c in t["columns"] if c[0] not in t["add_mssql"])
+    outs = ", ".join(f"OBJECT_ID(N'{SYNC}.out_{t['mssql']}')" for t in tables)
+    return f"""-- ---------------------------------------------------------------- schema drift
+-- ddl_guard = 'log' (default): ALTER, DROP or RENAME of a business table is written to {SYNC}.ddl_log.
+-- 'block': refused until the mapping is updated (UPDATE {SYNC}.settings SET value = N'block' WHERE name = N'ddl_guard').
+IF OBJECT_ID(N'{SYNC}.settings', N'U') IS NULL
+CREATE TABLE [{SYNC}].[settings] ([name] SYSNAME NOT NULL CONSTRAINT [PK_wajar_sync_settings] PRIMARY KEY, [value] NVARCHAR(100) NOT NULL);
+IF NOT EXISTS (SELECT 1 FROM [{SYNC}].[settings] WHERE [name] = N'ddl_guard') INSERT INTO [{SYNC}].[settings] VALUES (N'ddl_guard', N'log');
+IF OBJECT_ID(N'{SYNC}.ddl_log', N'U') IS NULL
+CREATE TABLE [{SYNC}].[ddl_log] (
+    [id]         BIGINT IDENTITY(1, 1) NOT NULL CONSTRAINT [PK_wajar_sync_ddl_log] PRIMARY KEY,
+    [at]         DATETIME2(3)  NOT NULL CONSTRAINT [DF_wajar_sync_ddl_log_at] DEFAULT (SYSUTCDATETIME()),
+    [login]      NVARCHAR(128) NOT NULL,
+    [event]      NVARCHAR(100) NOT NULL,
+    [table_name] SYSNAME       NOT NULL,
+    [blocked]    BIT           NOT NULL,
+    [command]    NVARCHAR(MAX) NULL
+);
+GO
+-- The DDL trigger runs as whoever changes the table: they need these two rights only.
+GRANT SELECT ON [{SYNC}].[settings] TO public;
+GRANT INSERT ON [{SYNC}].[ddl_log] TO public;
+GO
+CREATE OR ALTER TRIGGER [wajar_sync_ddl_guard] ON DATABASE
+FOR ALTER_TABLE, DROP_TABLE, RENAME
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @e XML = EVENTDATA();
+    DECLARE @schema SYSNAME = @e.value('(/EVENT_INSTANCE/SchemaName)[1]', 'sysname'),
+            @otype NVARCHAR(60) = @e.value('(/EVENT_INSTANCE/ObjectType)[1]', 'nvarchar(60)'),
+            @obj SYSNAME = @e.value('(/EVENT_INSTANCE/ObjectName)[1]', 'sysname'),
+            @target SYSNAME = @e.value('(/EVENT_INSTANCE/TargetObjectName)[1]', 'sysname'),
+            @event NVARCHAR(100) = @e.value('(/EVENT_INSTANCE/EventType)[1]', 'nvarchar(100)'),
+            @cmd NVARCHAR(MAX) = @e.value('(/EVENT_INSTANCE/TSQLCommand/CommandText)[1]', 'nvarchar(max)');
+    -- sp_rename of a column: the object is the column, the target its table.
+    DECLARE @tbl SYSNAME = CASE WHEN @otype = N'TABLE' THEN @obj ELSE @target END;
+    IF ISNULL(@schema, N'') <> N'{MSS}' OR ISNULL(@tbl, N'') NOT IN ({names}) RETURN;
+    DECLARE @block BIT = CASE WHEN EXISTS (SELECT 1 FROM [{SYNC}].[settings] WHERE [name] = N'ddl_guard' AND [value] = N'block') THEN 1 ELSE 0 END;
+    IF @block = 1 ROLLBACK;
+    INSERT INTO [{SYNC}].[ddl_log] ([login], [event], [table_name], [blocked], [command]) VALUES (ORIGINAL_LOGIN(), @event, @tbl, @block, @cmd);
+    IF @block = 1
+        THROW 50030, N'WAJAR: this table is synced and {SYNC}.settings ddl_guard = block. Update wajar/tables.json and run scripts/migrate.sh first, or set ddl_guard to log.', 1;
+END;
+GO
+-- Rows only where something needs attention. MISSING / TYPE / LONGER: the business table no longer fits
+-- tables.json (LONGER makes application writes fail). OUTBOX OUTDATED / CDC OUTDATED: tables.json changed but
+-- setup-db.sh (scripts/migrate.sh) has not run. UNMAPPED: a business column that is not synced (information).
+CREATE OR ALTER VIEW [{SYNC}].[schema_drift] AS
+WITH e(tbl, col, typ, len, out_type, out_len) AS (SELECT * FROM (VALUES
+    {exp}) v(tbl, col, typ, len, out_type, out_len)),
+k(tbl, col) AS (SELECT * FROM (VALUES
+    {known}) v(tbl, col)),
+b AS (
+    SELECT e.tbl, e.col, e.typ + ISNULL('(' + CAST(e.len AS NVARCHAR(10)) + ')', '') AS expected,
+           TYPE_NAME(c.system_type_id) + CASE WHEN x.chars IS NULL THEN '' WHEN x.chars = -1 THEN '(max)' ELSE '(' + CAST(x.chars AS NVARCHAR(10)) + ')' END AS actual,
+           CASE WHEN OBJECT_ID(N'{MSS}.' + QUOTENAME(e.tbl), N'U') IS NULL THEN 'MISSING TABLE'
+                WHEN c.name IS NULL THEN 'MISSING COLUMN: dropped or renamed; application writes fail'
+                WHEN e.len IS NOT NULL AND NOT (TYPE_NAME(c.system_type_id) IN ('varchar', 'char')
+                                              OR (e.typ = 'nvarchar' AND TYPE_NAME(c.system_type_id) IN ('nvarchar', 'nchar')))
+                     THEN 'TYPE DIFFERS: update tables.json'
+                WHEN e.len IS NOT NULL AND (x.chars = -1 OR x.chars > e.len) THEN 'LONGER: update tables.json; longer values make application writes fail'
+                WHEN e.len IS NOT NULL THEN 'OK'
+                WHEN TYPE_NAME(c.system_type_id) = e.typ
+                  OR (e.typ = 'int' AND TYPE_NAME(c.system_type_id) IN ('smallint', 'tinyint'))
+                  OR (e.typ = 'float' AND TYPE_NAME(c.system_type_id) IN ('real', 'int', 'smallint', 'tinyint'))
+                  OR (e.typ = 'datetime' AND TYPE_NAME(c.system_type_id) = 'smalldatetime') THEN 'OK'
+                ELSE 'TYPE DIFFERS: update tables.json' END AS status
+    FROM e
+    LEFT JOIN sys.columns c ON c.object_id = OBJECT_ID(N'{MSS}.' + QUOTENAME(e.tbl)) AND c.name = e.col
+    OUTER APPLY (SELECT CASE WHEN c.name IS NULL OR TYPE_NAME(c.system_type_id) NOT IN ('varchar', 'char', 'nvarchar', 'nchar') THEN NULL
+                             WHEN c.max_length = -1 THEN -1
+                             WHEN TYPE_NAME(c.system_type_id) IN ('nvarchar', 'nchar') THEN c.max_length / 2 ELSE c.max_length END AS chars) x)
+SELECT tbl AS table_name, col AS column_name, expected, actual, status FROM b WHERE status <> 'OK'
+UNION ALL
+SELECT N'out_' + e.tbl, e.col, e.out_type + '/' + CAST(e.out_len AS NVARCHAR(10)),
+       TYPE_NAME(o.system_type_id) + '/' + CAST(o.max_length AS NVARCHAR(10)), 'OUTBOX OUTDATED: run scripts/migrate.sh'
+FROM e LEFT JOIN sys.columns o ON o.object_id = OBJECT_ID(N'{SYNC}.' + QUOTENAME(N'out_' + e.tbl)) AND o.name = e.col
+WHERE o.name IS NULL OR o.system_type_id <> TYPE_ID(e.out_type) OR o.max_length <> e.out_len
+UNION ALL
+SELECT OBJECT_NAME(o.object_id), o.name, ct.capture_instance, NULL, 'CDC OUTDATED: run scripts/migrate.sh'
+FROM sys.columns o
+CROSS APPLY (SELECT TOP (1) capture_instance, object_id FROM cdc.change_tables WHERE source_object_id = o.object_id ORDER BY create_date DESC) ct
+WHERE o.object_id IN ({outs})
+  AND NOT EXISTS (SELECT 1 FROM sys.columns x WHERE x.object_id = ct.object_id AND x.name = o.name
+                                               AND x.system_type_id = o.system_type_id AND x.max_length = o.max_length)
+UNION ALL
+SELECT t.name, c.name, NULL, TYPE_NAME(c.system_type_id), 'UNMAPPED: not synced'
+FROM sys.columns c JOIN sys.tables t ON t.object_id = c.object_id
+WHERE SCHEMA_NAME(t.schema_id) = N'{MSS}' AND t.name IN ({names})
+  AND NOT EXISTS (SELECT 1 FROM k WHERE k.tbl = t.name AND k.col = c.name);
+GO
+"""
 
 
 def mssql_table(t):
@@ -228,6 +394,13 @@ def mssql_table(t):
     apply_set = ",\n                            ".join(f"{q(c[0])} = {val(c)}" for c in cs if c[0] != key) or f"{q(key)} = i.{q(key)}"
     ft = f"[{MSS}].{q(tb)}"
     lit = f"N'{MSS}.{tb}'"
+
+    def fit(table, col, decl):
+        ty, ln = ms_sys(decl)
+        return f"EXEC [{SYNC}].[fit_column] N'{table}', N'{col}', N'{decl}', N'{ty}', {ln};\n"
+    # The outbox key column (NOT NULL) is made with the table and never altered; a key change is a new table.
+    fits = "".join(fit(f"out_{tb}", c[0], ms_type(c[2])) for c in cs if c[0] != key) + \
+        "".join(fit(f"in_{tb}", c[0], ms_in_type(c[2])) for c in cs)
     undo_ident = ""
     if not t.get("to_mssql_inserts", True):
         insert = (f"                            THROW 50011, N'{MSS}.{tb}: creating rows from PostgreSQL is not enabled "
@@ -281,6 +454,35 @@ GO
 IF COL_LENGTH(N'{SYNC}.in_{tb}', N'cdc_error') IS NULL ALTER TABLE [{SYNC}].[in_{tb}] ADD [cdc_error] NVARCHAR(4000) NULL;
 IF COL_LENGTH(N'{SYNC}.in_{tb}', N'cdc_attempts') IS NULL
     ALTER TABLE [{SYNC}].[in_{tb}] ADD [cdc_attempts] INT NOT NULL CONSTRAINT [DF_in_{tb}_attempts] DEFAULT (0);
+GO
+-- Migration: tables made by an older mapping get the columns and types of this one.
+{fits}GO
+-- CDC on the outbox only (the business table is not captured). A capture instance keeps the columns the
+-- outbox had when it was made: when they changed, a second one is added and Debezium moves to it by itself
+-- (its "online schema update"). Then run EXEC {SYNC}.drop_old_capture_instances. Before the triggers, so
+-- every row written with the new columns is in the new capture instance.
+DECLARE @n INT, @ct INT, @old SYSNAME, @ci SYSNAME, @msg NVARCHAR(400);
+SELECT @n = COUNT(*) FROM cdc.change_tables WHERE source_object_id = OBJECT_ID(N'{SYNC}.out_{tb}');
+SELECT TOP (1) @ct = object_id FROM cdc.change_tables WHERE source_object_id = OBJECT_ID(N'{SYNC}.out_{tb}') ORDER BY create_date DESC;
+IF @n = 0
+    EXEC sys.sp_cdc_enable_table @source_schema = N'{SYNC}', @source_name = N'out_{tb}', @role_name = NULL, @supports_net_changes = 0;
+ELSE IF EXISTS (SELECT name, system_type_id, max_length, precision, scale FROM sys.columns WHERE object_id = OBJECT_ID(N'{SYNC}.out_{tb}')
+                EXCEPT SELECT name, system_type_id, max_length, precision, scale FROM sys.columns WHERE object_id = @ct AND name NOT LIKE N'[_][_]$%')
+     OR EXISTS (SELECT name FROM sys.columns WHERE object_id = @ct AND name NOT LIKE N'[_][_]$%'
+                EXCEPT SELECT name FROM sys.columns WHERE object_id = OBJECT_ID(N'{SYNC}.out_{tb}'))
+BEGIN
+    IF @n >= 2
+    BEGIN
+        SELECT TOP (1) @old = capture_instance FROM cdc.change_tables WHERE source_object_id = OBJECT_ID(N'{SYNC}.out_{tb}') ORDER BY create_date;
+        SET @msg = N'{SYNC}.out_{tb} changed, but it has two capture instances already. Once Debezium reads the newer one, '
+                 + N'run EXEC {SYNC}.drop_old_capture_instances (drops ' + @old + N'), then run the setup again.';
+        THROW 50020, @msg, 1;
+    END;
+    SET @ci = N'{SYNC}_out_{tb}_' + FORMAT(SYSUTCDATETIME(), N'yyyyMMddHHmmss');
+    PRINT N'migrate: new capture instance ' + @ci;
+    EXEC sys.sp_cdc_enable_table @source_schema = N'{SYNC}', @source_name = N'out_{tb}', @role_name = NULL,
+         @supports_net_changes = 0, @capture_instance = @ci;
+END;
 GO
 -- Inbox trigger: applies a change from PostgreSQL if it is newer than the last change of that row.
 -- Runs for new rows and for rows set back to cdc_result = NULL (retry). A change that fails (too long,
@@ -399,10 +601,6 @@ BEGIN
     WHEN NOT MATCHED THEN INSERT ([table_name], [sync_key], [last_ts], [last_origin]) VALUES (N'{tb}', s.k, s.ts, 'M');
 END;
 GO
--- CDC on the outbox only (the business table is not captured).
-IF NOT EXISTS (SELECT 1 FROM cdc.change_tables WHERE source_object_id = OBJECT_ID(N'{SYNC}.out_{tb}'))
-    EXEC sys.sp_cdc_enable_table @source_schema = N'{SYNC}', @source_name = N'out_{tb}', @role_name = NULL, @supports_net_changes = 0;
-GO
 """
 
 
@@ -423,6 +621,23 @@ CREATE TABLE IF NOT EXISTS {SYNC}.row_meta (
     last_origin char(1) NOT NULL,
     PRIMARY KEY (table_name, sync_key)
 );
+-- Migration: brings an outbox / inbox column to the type tables.json gives it. Adds it when missing,
+-- changes its type when format_type() differs; never drops a column (a column left out of the mapping
+-- stays, NULL). The publication sends new columns by itself.
+CREATE OR REPLACE FUNCTION {SYNC}.fit_column(tbl text, col text, decl text, canon text) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE cur text;
+BEGIN
+  SELECT format_type(a.atttypid, a.atttypmod) INTO cur FROM pg_attribute a
+  WHERE a.attrelid = format('{SYNC}.%I', tbl)::regclass AND a.attname = col AND a.attnum > 0 AND NOT a.attisdropped;
+  IF NOT FOUND THEN
+    EXECUTE format('ALTER TABLE {SYNC}.%I ADD COLUMN %I %s', tbl, col, decl);
+    RAISE NOTICE 'migrate: {SYNC}.%: added % %', tbl, col, decl;
+  ELSIF cur <> canon THEN
+    EXECUTE format('ALTER TABLE {SYNC}.%I ALTER COLUMN %I TYPE %s', tbl, col, decl);
+    RAISE NOTICE 'migrate: {SYNC}.%: % % -> %', tbl, col, cur, decl;
+  END IF;
+END $$;
 """]
     for t in tables:
         s.append(pg_table(t))
@@ -494,6 +709,7 @@ BEGIN
   END IF;
 END $$;
 
+{pg_drift(tables)}
 -- Source role (Debezium): reads the outbox only. The connector creates slot {OB['slot']} on first start.
 DO $$
 BEGIN
@@ -509,6 +725,103 @@ GRANT USAGE ON SCHEMA {SYNC} TO :"sink_user";
 GRANT SELECT, INSERT, UPDATE ON {ins} TO :"sink_user";
 """)
     return "".join(s)
+
+
+def pg_drift(tables):
+    """Schema drift: an event trigger that logs (or blocks) ALTER / DROP of the business tables, and a view
+    comparing the business tables and outboxes with tables.json."""
+    names = ", ".join(f"'{PGS}.{t['pg']}'" for t in tables)
+    regs = ", ".join(f"to_regclass('{PGS}.{t['pg']}')" for t in tables)
+    exp = ",\n        ".join(f"('{t['pg']}', '{c[1]}', '{pg_expect(c)[0]}', {null(pg_expect(c)[1])}, '{pg_canon(pg_type(c))}')"
+                             for t in tables for c in cols(t))
+    known = ",\n        ".join(f"('{t['pg']}', '{n}')" for t in tables
+                               for n in dict.fromkeys([c[1] for c in t["columns"]] + t["pg_extra"]))
+    return f"""-- ---------------------------------------------------------------- schema drift
+-- ddl_guard = 'log' (default): ALTER or DROP of a business table is written to {SYNC}.ddl_log.
+-- 'block': refused until the mapping is updated (UPDATE {SYNC}.settings SET value = 'block' WHERE name = 'ddl_guard');
+-- a refused command is not logged (its transaction is rolled back), only reported to whoever ran it.
+CREATE TABLE IF NOT EXISTS {SYNC}.settings (name text PRIMARY KEY, value text NOT NULL);
+INSERT INTO {SYNC}.settings VALUES ('ddl_guard', 'log') ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS {SYNC}.ddl_log (
+    id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    at         timestamptz NOT NULL DEFAULT now(),
+    login      text    NOT NULL,
+    event      text    NOT NULL,
+    table_name text    NOT NULL,
+    blocked    boolean NOT NULL,
+    command    text
+);
+CREATE OR REPLACE FUNCTION {SYNC}.ddl_guard() RETURNS event_trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE hit text;
+BEGIN
+  IF TG_EVENT = 'ddl_command_end' THEN
+    SELECT string_agg(DISTINCT n.nspname || '.' || c.relname, ', ') INTO hit
+    FROM pg_event_trigger_ddl_commands() d JOIN pg_class c ON c.oid = d.objid JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE d.classid = 'pg_class'::regclass AND n.nspname || '.' || c.relname IN ({names});
+  ELSE
+    SELECT string_agg(DISTINCT schema_name || '.' || object_name, ', ') INTO hit
+    FROM pg_event_trigger_dropped_objects()
+    WHERE object_type = 'table' AND schema_name || '.' || object_name IN ({names});
+  END IF;
+  IF hit IS NULL THEN RETURN; END IF;
+  IF EXISTS (SELECT 1 FROM {SYNC}.settings WHERE name = 'ddl_guard' AND value = 'block') THEN
+    RAISE EXCEPTION 'WAJAR: % is synced and {SYNC}.settings ddl_guard = block', hit
+      USING HINT = 'Update wajar/tables.json and run scripts/migrate.sh first, or set ddl_guard to log.';
+  END IF;
+  INSERT INTO {SYNC}.ddl_log (login, event, table_name, blocked, command) VALUES (session_user, TG_TAG, hit, false, current_query());
+END $$;
+-- Event triggers need a superuser. Without one, the setup goes on and schema_drift is the only check.
+DO $$
+BEGIN
+  IF (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) THEN
+    DROP EVENT TRIGGER IF EXISTS wajar_sync_ddl_guard;
+    DROP EVENT TRIGGER IF EXISTS wajar_sync_ddl_guard_drop;
+    CREATE EVENT TRIGGER wajar_sync_ddl_guard ON ddl_command_end WHEN TAG IN ('ALTER TABLE')
+      EXECUTE FUNCTION {SYNC}.ddl_guard();
+    CREATE EVENT TRIGGER wajar_sync_ddl_guard_drop ON sql_drop WHEN TAG IN ('DROP TABLE')
+      EXECUTE FUNCTION {SYNC}.ddl_guard();
+  ELSE
+    RAISE NOTICE 'not a superuser: event trigger wajar_sync_ddl_guard not created; check {SYNC}.schema_drift instead';
+  END IF;
+END $$;
+
+-- Rows only where something needs attention. MISSING / TYPE / LONGER: the business table no longer fits
+-- tables.json (LONGER makes application writes fail). OUTBOX OUTDATED: tables.json changed but setup-db.sh
+-- (scripts/migrate.sh) has not run. UNMAPPED: a business column that is not synced (information).
+CREATE OR REPLACE VIEW {SYNC}.schema_drift AS
+WITH e(tbl, col, typ, len, out_type) AS (VALUES
+        {exp}),
+k(tbl, col) AS (VALUES
+        {known}),
+b AS (
+    SELECT e.tbl, e.col, e.typ || COALESCE('(' || e.len || ')', '') AS expected,
+           format_type(a.atttypid, a.atttypmod) AS actual,
+           CASE WHEN to_regclass('{PGS}.' || quote_ident(e.tbl)) IS NULL THEN 'MISSING TABLE'
+                WHEN a.attname IS NULL THEN 'MISSING COLUMN: dropped or renamed; application writes fail'
+                WHEN e.len IS NOT NULL AND a.atttypid NOT IN ('varchar'::regtype, 'bpchar'::regtype)
+                     THEN 'TYPE DIFFERS: update tables.json'
+                WHEN e.len IS NOT NULL AND (a.atttypmod < 0 OR a.atttypmod - 4 > e.len)
+                     THEN 'LONGER: update tables.json; longer values make application writes fail'
+                WHEN e.len IS NOT NULL THEN 'OK'
+                WHEN a.atttypid::regtype::text = e.typ
+                  OR (e.typ = 'integer' AND a.atttypid = 'smallint'::regtype)
+                  OR (e.typ = 'double precision' AND a.atttypid IN ('real'::regtype, 'integer'::regtype, 'smallint'::regtype)) THEN 'OK'
+                ELSE 'TYPE DIFFERS: update tables.json' END AS status
+    FROM e LEFT JOIN pg_attribute a
+      ON a.attrelid = to_regclass('{PGS}.' || quote_ident(e.tbl)) AND a.attname = e.col AND a.attnum > 0 AND NOT a.attisdropped)
+SELECT tbl AS table_name, col AS column_name, expected, actual, status FROM b WHERE status <> 'OK'
+UNION ALL
+SELECT 'out_' || e.tbl, e.col, e.out_type, format_type(o.atttypid, o.atttypmod), 'OUTBOX OUTDATED: run scripts/migrate.sh'
+FROM e LEFT JOIN pg_attribute o
+  ON o.attrelid = to_regclass('{SYNC}.' || quote_ident('out_' || e.tbl)) AND o.attname = e.col AND o.attnum > 0 AND NOT o.attisdropped
+WHERE o.attname IS NULL OR format_type(o.atttypid, o.atttypmod) <> e.out_type
+UNION ALL
+SELECT c.relname::text, a.attname::text, NULL, format_type(a.atttypid, a.atttypmod), 'UNMAPPED: not synced'
+FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+WHERE a.attrelid IN ({regs}) AND a.attnum > 0 AND NOT a.attisdropped
+  AND NOT EXISTS (SELECT 1 FROM k WHERE k.tbl = c.relname AND k.col = a.attname);
+"""
 
 
 def pg_table(t):
@@ -543,6 +856,9 @@ def pg_table(t):
         delete = f"""  IF TG_OP = 'DELETE' THEN
     RETURN NULL;  -- to_mssql_deletes = false: deletes here are not copied to SQL Server
   ELSE"""
+    fits = "".join(f"  PERFORM {SYNC}.fit_column('out_{tb}', '{c[1]}', '{pg_type(c)}', '{pg_canon(pg_type(c))}');\n"
+                   for c in cs if c[1] != key) + \
+        "".join(f"  PERFORM {SYNC}.fit_column('in_{tb}', '{c[1]}', '{pg_in_type(c)}', '{pg_canon(pg_in_type(c))}');\n" for c in cs)
     seq_fix = ""
     if t["pg_key_identity"]:
         seq_fix = f"""-- Key ranges: SQL Server keeps 1..{PG_RANGE - 1}; PostgreSQL's identity starts at {PG_RANGE}.
@@ -577,6 +893,10 @@ CREATE TABLE IF NOT EXISTS {SYNC}.in_{tb} (
 );
 ALTER TABLE {SYNC}.in_{tb} ADD COLUMN IF NOT EXISTS cdc_error text;
 ALTER TABLE {SYNC}.in_{tb} ADD COLUMN IF NOT EXISTS cdc_attempts integer NOT NULL DEFAULT 0;
+-- Migration: tables made by an older mapping get the columns and types of this one.
+DO $$
+BEGIN
+{fits}END $$;
 
 -- Inbox trigger: applies a change from SQL Server if it is newer than the last change of that row.
 -- Runs for new rows and for rows set back to cdc_result = NULL (retry). A change that fails (too long,
@@ -1177,6 +1497,8 @@ def main():
         for d in ("to-pg", "to-mssql"):
             s = sink(t, d)
             out(f"configs/sink/{s['name']}.json", json.dumps(s, indent=4))
+    if os.environ.get("WAJAR_OUT"):
+        return
     ms_tables, pg_tables = business_tables()
     out("../init/mssql-01-tables.sql", ms_tables)
     out("../init/postgres-01-tables.sql", pg_tables)

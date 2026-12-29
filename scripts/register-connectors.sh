@@ -6,8 +6,10 @@
 #   scripts/register-connectors.sh --dry-run ...   # print the configs (passwords masked), send nothing
 # Uses PUT /connectors/<name>/config: creates a missing connector, updates an
 # existing one in place (offsets kept; a paused connector stays paused).
+# WAJAR_OUT: take the configs from that folder instead of wajar/outbox (gen-outbox.py's).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+OB_DIR=${WAJAR_OUT:-wajar/outbox}
 . scripts/env.sh
 check_sink_logins
 
@@ -45,5 +47,5 @@ if [ $# -gt 0 ]; then
   exit 0
 fi
 
-put wajar/outbox/configs/source/*.json
-put wajar/outbox/configs/sink/*.json
+put "$OB_DIR"/configs/source/*.json
+put "$OB_DIR"/configs/sink/*.json

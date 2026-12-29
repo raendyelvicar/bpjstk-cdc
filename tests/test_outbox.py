@@ -31,13 +31,19 @@ only unless --allow-remote. Test rows have an NPP starting with 'CDCO'; they are
   O-21  several changes of one row within the same millisecond all arrive, both ways
   O-22  a redelivered change is not applied twice: inbox row still there, and after its cleanup
   O-23  heartbeat: the PostgreSQL slot moves past WAL that has nothing to do with WAJAR
+  O-24  drift guard: ALTER of a business table is logged and shown as UNMAPPED; refused in block mode
+  O-25  migration (scripts/migrate.sh): a column added to the mapping syncs both ways after a new CDC capture
+        instance; the old one is dropped; removed again the same way (changes the prog tables while it runs)
 """
 import datetime as dt
 import json
 import os
 import random
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 
 import psycopg2
@@ -605,11 +611,122 @@ def o23():
             time.sleep(3)
 
 
+def guard(mode):
+    ms("UPDATE wajar_sync.settings SET value = %s WHERE name = 'ddl_guard'", mode)
+    pg("UPDATE wajar_sync.settings SET value = %s WHERE name = 'ddl_guard'", mode)
+
+
+def drift(side, table):
+    q = ms if side == "ms" else pg
+    return q("SELECT column_name, status FROM wajar_sync.schema_drift WHERE table_name = %s", table)
+
+
+def o24():
+    """drift guard"""
+    t = TB["prog"]
+    ms_id = ms("SELECT MAX(id) FROM wajar_sync.ddl_log")[0][0] or 0
+    pg_id = pg("SELECT MAX(id) FROM wajar_sync.ddl_log")[0][0] or 0
+    ms(f"ALTER TABLE dbo.[{t['mssql']}] ADD CdcoDrift INT NULL")
+    pg(f"ALTER TABLE public.{t['pg']} ADD COLUMN cdco_drift int")
+    try:
+        r = ms("SELECT table_name, blocked FROM wajar_sync.ddl_log WHERE id > %s", ms_id)
+        assert r == [(t["mssql"], False)], f"SQL Server ddl_log: {r}"
+        r = pg("SELECT table_name, blocked FROM wajar_sync.ddl_log WHERE id > %s", pg_id)
+        assert r == [(f"public.{t['pg']}", False)], f"PostgreSQL ddl_log: {r}"
+        assert ("CdcoDrift", "UNMAPPED: not synced") in drift("ms", t["mssql"]), drift("ms", t["mssql"])
+        assert ("cdco_drift", "UNMAPPED: not synced") in drift("pg", t["pg"]), drift("pg", t["pg"])
+        guard("block")
+        for q, sql in ((ms, f"ALTER TABLE dbo.[{t['mssql']}] DROP COLUMN CdcoDrift"),
+                       (pg, f"ALTER TABLE public.{t['pg']} DROP COLUMN cdco_drift")):
+            try:
+                q(sql)
+                raise AssertionError(f"not refused in block mode: {sql}")
+            except (pymssql.Error, psycopg2.Error) as e:
+                assert "ddl_guard" in str(e), f"refused for another reason: {e}"
+        r = ms("SELECT blocked FROM wajar_sync.ddl_log WHERE id > %s ORDER BY id", ms_id)
+        assert r == [(False,), (True,)], f"SQL Server should log the refused ALTER: {r}"
+        assert ms(f"SELECT COL_LENGTH('dbo.{t['mssql']}', 'CdcoDrift')")[0][0], "SQL Server column dropped in block mode"
+        assert pg(f"SELECT count(*) FROM information_schema.columns WHERE table_name = '{t['pg']}' AND column_name = 'cdco_drift'")[0][0], \
+            "PostgreSQL column dropped in block mode"
+    finally:
+        guard("log")
+        ms(f"IF COL_LENGTH('dbo.{t['mssql']}', 'CdcoDrift') IS NOT NULL ALTER TABLE dbo.[{t['mssql']}] DROP COLUMN CdcoDrift")
+        pg(f"ALTER TABLE public.{t['pg']} DROP COLUMN IF EXISTS cdco_drift")
+    assert not drift("ms", t["mssql"]) and not drift("pg", t["pg"]), "drift left after the columns were dropped"
+
+
+def sh(*args, **env):
+    r = subprocess.run(args, cwd=ROOT, env={**os.environ, **env}, capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, f"{' '.join(args)} failed:\n{r.stdout[-3000:]}\n{r.stderr[-3000:]}"
+    return r.stdout
+
+
+def capture_instances(t):
+    return ms("""SELECT ct.capture_instance FROM cdc.change_tables ct
+                 WHERE ct.source_object_id = OBJECT_ID(%s) ORDER BY ct.create_date, ct.capture_instance""",
+              f"wajar_sync.out_{t['mssql']}")
+
+
+def ct_has(instance, col):
+    return bool(ms("""SELECT 1 FROM cdc.captured_columns cc JOIN cdc.change_tables ct ON ct.object_id = cc.object_id
+                      WHERE ct.capture_instance = %s AND cc.column_name = %s""", instance, col))
+
+
+def o25():
+    """migration: a column added to the mapping, both ways, then removed again"""
+    t = TB["prog"]
+    tmp = tempfile.mkdtemp(prefix="wajar-migrate-")
+    mapping = json.loads(json.dumps(M))
+    next(x for x in mapping["tables"] if x["short"] == "prog")["columns"].append(["Keterangan", "keterangan", "varchar(50)"])
+    with open(os.path.join(tmp, "tables.json"), "w") as f:
+        json.dump(mapping, f)
+    out = os.path.join(tmp, "outbox")
+    ms(f"IF COL_LENGTH('dbo.{t['mssql']}', 'Keterangan') IS NULL ALTER TABLE dbo.[{t['mssql']}] ADD Keterangan VARCHAR(50) NULL")
+    pg(f"ALTER TABLE public.{t['pg']} ADD COLUMN IF NOT EXISTS keterangan varchar(50)")
+    try:
+        assert drift("ms", t["mssql"]) == [("Keterangan", "UNMAPPED: not synced")], drift("ms", t["mssql"])
+        before = capture_instances(t)
+        sh(sys.executable, "scripts/gen-outbox.py", WAJAR_TABLES=os.path.join(tmp, "tables.json"), WAJAR_OUT=out)
+        sh("bash", "scripts/migrate.sh", WAJAR_OUT=out)
+        after = capture_instances(t)
+        assert len(after) == len(before) + 1 and ct_has(after[-1][0], "Keterangan"), f"capture instances {before} -> {after}"
+        assert not drift("ms", t["mssql"]) and not drift("pg", t["pg"]), (drift("ms", t["mssql"]), drift("pg", t["pg"]))
+        k = t_insert("ms", t, {"Keterangan": "dari SQL Server"})
+        wait(lambda: None if pg(f"SELECT keterangan FROM public.{t['pg']} WHERE {t['key'][1]} = %s", k) == [("dari SQL Server",)]
+             else pg(f"SELECT keterangan FROM public.{t['pg']} WHERE {t['key'][1]} = %s", k), "new column SQL Server -> PostgreSQL")
+        pg(f"UPDATE public.{t['pg']} SET keterangan = 'dari PostgreSQL' WHERE {t['key'][1]} = %s", k)
+        wait(lambda: None if ms(f"SELECT Keterangan FROM dbo.[{t['mssql']}] WHERE [{t['key'][0]}] = %s", k) == [("dari PostgreSQL",)]
+             else ms(f"SELECT Keterangan FROM dbo.[{t['mssql']}] WHERE [{t['key'][0]}] = %s", k), "new column PostgreSQL -> SQL Server")
+        wait(lambda: t_diff(t, k), "other columns")
+        sh("bash", "scripts/migrate.sh", "--drop-old-capture")
+        assert capture_instances(t) == after[-1:], f"old capture instance not dropped: {capture_instances(t)}"
+    finally:
+        # Back to the real mapping: the business columns and the outbox / inbox columns go, then a second
+        # migration (a new capture instance without the column), checked with a change after it.
+        ms(f"IF COL_LENGTH('dbo.{t['mssql']}', 'Keterangan') IS NOT NULL ALTER TABLE dbo.[{t['mssql']}] DROP COLUMN Keterangan")
+        pg(f"ALTER TABLE public.{t['pg']} DROP COLUMN IF EXISTS keterangan")
+        for side in ("out", "in"):
+            ms(f"IF COL_LENGTH('wajar_sync.{side}_{t['mssql']}', 'Keterangan') IS NOT NULL "
+               f"ALTER TABLE wajar_sync.[{side}_{t['mssql']}] DROP COLUMN Keterangan")
+            pg(f"ALTER TABLE wajar_sync.{side}_{t['pg']} DROP COLUMN IF EXISTS keterangan")
+        if len(capture_instances(t)) > 1:  # the test stopped before its own --drop-old-capture
+            sh("bash", "scripts/migrate.sh", "--drop-old-capture")
+        sh("bash", "scripts/migrate.sh")
+        shutil.rmtree(tmp, ignore_errors=True)
+    k = t_insert("pg", t)
+    wait(lambda: t_diff(t, k), "after the restore, PostgreSQL -> SQL Server")
+    ms(f"UPDATE dbo.[{t['mssql']}] SET ProgPembelajaran = 'CDCO setelah restore' WHERE [{t['key'][0]}] = %s", k)
+    wait(lambda: t_diff(t, k), "after the restore, SQL Server -> PostgreSQL")
+    sh("bash", "scripts/migrate.sh", "--drop-old-capture")
+    assert len(capture_instances(t)) == 1 and not ct_has(capture_instances(t)[0][0], "Keterangan"), capture_instances(t)
+    assert not drift("ms", t["mssql"]) and not drift("pg", t["pg"]), (drift("ms", t["mssql"]), drift("pg", t["pg"]))
+
+
 TESTS = [("O-01", o01), ("O-02", o02), ("O-03", o03), ("O-04", o04), ("O-05", o05), ("O-06", o06),
          ("O-07", o07), ("O-08", o08), ("O-09", o09), ("O-10", o10), ("O-11", o11),
          ("O-12", o12), ("O-13", o13), ("O-14", o14), ("O-15", o15),
          ("O-16", o16), ("O-17", o17), ("O-18", o18), ("O-19", o19), ("O-20", o20),
-         ("O-21", o21), ("O-22", o22), ("O-23", o23)]
+         ("O-21", o21), ("O-22", o22), ("O-23", o23), ("O-24", o24), ("O-25", o25)]
 
 
 def cleanup():

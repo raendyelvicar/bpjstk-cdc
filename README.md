@@ -96,7 +96,8 @@ wajar/tables.json     Tables and column mapping: the source for everything gener
 wajar/outbox/         Generated SQL and connector configs, and the main README
 wajar/init/           Generated business tables, for servers that do not have them
 scripts/              env.sh (settings), init-db.sh, check-ready.sh, setup-db.sh,
-                      register-connectors.sh, render-config.sh, gen-outbox.py (generator)
+                      register-connectors.sh, render-config.sh, gen-outbox.py (generator),
+                      migrate.sh (after a change of tables.json)
 tests/test_outbox.py  End-to-end tests
 docker-compose.yaml   Docker stack; Dockerfile.connect adds the JDBC sink to Debezium Connect
 ```

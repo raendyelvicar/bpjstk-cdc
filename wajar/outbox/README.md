@@ -63,6 +63,9 @@ In schema `wajar_sync`, on both databases:
 | `row_meta` | Last change per row. Never cleaned up. |
 | `heartbeat` (PostgreSQL only) | One row, updated every minute by the source connector so its replication slot keeps moving. |
 | `inbox_errors` | View over the errors of all eight inboxes. |
+| `schema_drift` | View: business tables and outboxes that no longer match `tables.json` (see Schema changes). |
+| `ddl_log`, `settings` | Log of `ALTER` / `DROP` / rename of the business tables, and the guard's mode. |
+| `fit_column`, `drop_old_capture_instances` (SQL Server) | Used by the setup and `scripts/migrate.sh`. |
 | `retry_errors`, `cleanup` | Run on a schedule, see below. |
 
 Outside that schema:
@@ -71,7 +74,10 @@ Outside that schema:
   PostgreSQL.
 - The identity sequences of `prog`, `pemb`, `pemb_tgl` and `pemb_eviden` on PostgreSQL move to
   1,000,000,000, so new keys do not collide with SQL Server's. This changes sequences, not columns.
-- SQL Server: CDC enabled on the database and on the outbox tables only; two Agent jobs; the sink login.
+- SQL Server: CDC enabled on the database and on the outbox tables only; two Agent jobs; the sink login;
+  the database DDL trigger `wajar_sync_ddl_guard`.
+- PostgreSQL: the event triggers `wajar_sync_ddl_guard` and `wajar_sync_ddl_guard_drop`, only when the setup
+  runs as a superuser (otherwise a NOTICE says so, and `schema_drift` is the only check).
 - PostgreSQL: publication `wajar_ob_publication` (outbox tables and heartbeat only) and role `debezium_replication`.
   Debezium creates the slot `wajar_ob_slot` when the source first starts.
 
@@ -143,7 +149,8 @@ bash scripts/register-connectors.sh
 
 **Update:** re-run `scripts/setup-db.sh`. It is safe to re-run and keeps the data in the outboxes and
 inboxes. Register the connectors again only if their configs changed, after the setup. Do it at a quiet time: each
-PostgreSQL trigger is dropped and created again, and a write in between would not be recorded.
+PostgreSQL trigger is dropped and created again, and a write in between would not be recorded. After a change
+of `tables.json`, use `scripts/migrate.sh` instead (see Schema changes).
 
 ### Readiness check
 
@@ -163,6 +170,49 @@ It checks:
 - Sync keys: unique, identity, and SQL Server's IDENTITY counter below the PostgreSQL range.
 - Existing triggers (the old flow's are WRONG) and the names the setup creates.
 - The rights of the setup login.
+
+## Schema changes
+
+Kafka and Debezium carry a new column only as far as the outbox: the outbox and inbox are declared from
+`tables.json`, the triggers list their columns, and the sinks only pass the columns of their include list.
+A change of a business table therefore goes through `tables.json`.
+
+**Detect.** `SELECT * FROM wajar_sync.schema_drift;` on each side lists only what needs attention:
+
+| `status` | Meaning |
+| --- | --- |
+| `MISSING TABLE`, `MISSING COLUMN` | A mapped table or column is gone or renamed: application writes fail (the trigger names it) |
+| `TYPE DIFFERS`, `LONGER` | The business column no longer fits the outbox column: longer values make application writes fail |
+| `OUTBOX OUTDATED` | `tables.json` changed, the migration has not run |
+| `CDC OUTDATED` (SQL Server) | The outbox changed, its newest capture instance does not have the change |
+| `UNMAPPED` | A business column that is not synced. Information only |
+
+`ALTER TABLE`, `DROP TABLE` and renames of the eight business tables are also written to
+`wajar_sync.ddl_log` (who, when, the command). To refuse them until the mapping is updated:
+
+```sql
+UPDATE wajar_sync.settings SET value = 'block' WHERE name = 'ddl_guard';   -- back: 'log'
+```
+
+In block mode SQL Server still logs the attempt (`blocked = 1`); PostgreSQL only reports the error to whoever
+ran it. On PostgreSQL this needs the event triggers, so a setup run as superuser.
+
+**Migrate.** For a column added to the mapping, or a synced column made longer:
+
+1. Change the business tables, then `wajar/tables.json`.
+2. `python3 scripts/gen-outbox.py`, then `bash scripts/check-ready.sh db`.
+3. `bash scripts/migrate.sh`. It pauses the sinks (a sink still on the old include list would drop the new
+   column's values), runs `setup-db.sh`, registers the connectors, resumes the sinks, restarts any failed
+   task, and shows `schema_drift`. The setup adds or widens the `out_` / `in_` columns and re-creates the
+   triggers; on SQL Server it enables a new CDC capture instance (`wajar_sync_out_<table>_<time>`) for each
+   outbox whose columns changed, and Debezium switches to it by itself.
+4. Once a change made after the migration has reached the other side, `bash scripts/migrate.sh
+   --drop-old-capture`. SQL Server keeps at most two capture instances per table: until the old one is
+   dropped, a second migration of the same table stops with an error that says so.
+
+A column removed from the mapping stays in `out_` / `in_`, nullable and no longer filled; nothing is
+dropped. A renamed column is a removal plus an addition. Changing a key column or a column's type
+category (e.g. `int` to `varchar`) is not covered: plan it as a new setup of that table.
 
 ## Errors
 
@@ -220,8 +270,9 @@ also gone after 3 days; copy the rows elsewhere if an audit needs them.
 
 ## Tests
 
-`tests/test_outbox.py` runs O-01 to O-23 end to end: both directions on every table, conflicts, loopback,
-deletes, errors and retries, retention, several changes in one millisecond, redelivery and the heartbeat. Pass test
+`tests/test_outbox.py` runs O-01 to O-25 end to end: both directions on every table, conflicts, loopback,
+deletes, errors and retries, retention, several changes in one millisecond, redelivery, the heartbeat, the
+DDL guard and a migration (O-25 adds a column to `prog` on both sides and removes it again). Pass test
 names to run only those, e.g. `tests/test_outbox.py O-21`.
 
 It writes test rows and deletes them at the end, and also deletes **all** inbox rows in error. It refuses
@@ -242,9 +293,8 @@ localhost, and `APP_ENV=local` (the default) is such a server: set `APP_ENV=dock
   `wajar_sync` on one database only and installing it again.
 - Last-writer-wins compares the two servers' clocks; keep both on NTP.
 - Every application write gets one extra insert (outbox) and one upsert (`row_meta`).
-- If a business table gains a column to sync, or a synced column gets longer, update `tables.json`,
-  regenerate and adjust the outbox and inbox tables: the setup creates missing tables but does not add
-  or alter data columns in existing ones.
+- A business table change reaches the other side only after `tables.json` and `scripts/migrate.sh` (see
+  Schema changes); until then `schema_drift` shows it. Columns are never dropped from `out_` / `in_`.
 - While the PostgreSQL source is stopped or failed, its slot keeps all WAL of the server and can fill the
   disk. Monitor `pg_replication_slots`, or set `max_slot_wal_keep_size`. When you remove the connector for
   good, also drop the slot: `SELECT pg_drop_replication_slot('wajar_ob_slot');`.
